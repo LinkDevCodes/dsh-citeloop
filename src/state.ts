@@ -63,6 +63,43 @@ function createState(turn: number): SessionState {
 export class TurnState {
   /** 会话对象 → 该会话的校验状态；会话释放时条目随之消失。 */
   private readonly bySession = new WeakMap<object, SessionState>()
+  /**
+   * 会话对象 → 会话级来源范围（`/citeloop-source` 设定）。
+   *
+   * 单独存放而不是塞进 `SessionState`：后者每回合重建，
+   * 而“这个会话只许用某几个站点”是跨回合的设定，不该被回合切换抹掉。
+   */
+  private readonly policyBySession = new WeakMap<object, readonly string[]>()
+
+  /**
+   * 读取会话级来源范围。
+   *
+   * @param session - 宿主会话对象。
+   * @returns 已设定的域名列表；没设过时为空数组（表示不限制）。
+   * @example
+   * states.setPolicy(session, ['nature.com'])
+   * states.policyOf(session) // ['nature.com']
+   */
+  policyOf(session: object): readonly string[] {
+    return this.policyBySession.get(session) ?? []
+  }
+
+  /**
+   * 设定会话级来源范围（跨回合生效）。
+   *
+   * 传空数组等于取消限制：直接删条目，避免留着空数组这种“既是限制又不是”的状态。
+   *
+   * @param session - 宿主会话对象。
+   * @param domains - 归一化后的域名列表；空数组表示取消限制。
+   * @returns 无返回值。
+   * @example
+   * states.setPolicy(session, ['nature.com', 'science.org'])
+   * states.setPolicy(session, []) // 取消限制
+   */
+  setPolicy(session: object, domains: readonly string[]): void {
+    if (domains.length === 0) this.policyBySession.delete(session)
+    else this.policyBySession.set(session, domains)
+  }
 
   /**
    * 进入（或延续）某个回合，返回其状态。
@@ -167,5 +204,6 @@ export class TurnState {
    */
   reset(session: object): void {
     this.bySession.delete(session)
+    this.policyBySession.delete(session)
   }
 }

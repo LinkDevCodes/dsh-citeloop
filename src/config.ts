@@ -11,6 +11,7 @@
  * L2 解析层与 L3 验证层只读取解析后的值，不再各自兜底。
  */
 import z from '@deepseek-ai/schemastery'
+import { normalizeHost } from './policy.ts'
 
 /** 运行模式。 */
 export type Mode =
@@ -56,6 +57,18 @@ export interface Config {
    * 需要把报告当评审证据存档时打开，原文会放进可折叠的 `<details>` 块里。
    */
   reportIncludeDraft: boolean
+  /**
+   * 配置级基线来源范围：非空时，**所有**回合都只允许引用这些站点的内容。
+   *
+   * 与输入框里的 `@站点` 是同一套语义（含子域），区别只在于作用范围：
+   * 这里配的长期生效，`@站点` 只管当回合。两者同时存在时，`@站点` 优先。
+   */
+  allowedSources: string[]
+  /**
+   * 登录凭据 JSON 的路径；留空表示用默认位置
+   * （`CITELOOP_CREDENTIALS` 环境变量 → `~/.citeloop/credentials.json`）。
+   */
+  credentialsFile: string
 }
 
 /** schemastery 配置 schema：cordis.yml 的 `config:` 与它做校验。 */
@@ -77,14 +90,21 @@ export const Config: z<Config> = z.object({
   unitJaccardStop: z.percent().default(0.85).description('失败单元相似度熔断阈值'),
   citationCollapseRatio: z.percent().default(0.5).description('引用密度坍缩比例阈值'),
   reportIncludeDraft: z.boolean().default(false).description('Markdown 报告是否附上草稿原文'),
+  allowedSources: z
+    .array(z.string())
+    .default([])
+    .description('配置级来源范围（域名白名单；空表示不限制，可用 @站点 逐回合覆盖）'),
+  credentialsFile: z.string().default('').description('登录凭据 JSON 路径（空表示默认位置）'),
 })
 
 /** 已解析、已归一化的配置（值域被钳制过）。 */
-export interface ResolvedConfig extends Omit<Config, 'mode' | 'retrievalTools'> {
+export interface ResolvedConfig extends Omit<Config, 'mode' | 'retrievalTools' | 'allowedSources'> {
   /** 已校验的运行模式，保证只会是 `Mode` 中的值。 */
   readonly mode: Mode
   /** 归一化后冻结的列表（去重、非空）。 */
   readonly retrievalTools: readonly string[]
+  /** 归一化后的来源范围（小写、去 `www.`、去重）；空数组表示不限制。 */
+  readonly allowedSources: readonly string[]
 }
 
 /** 默认值；`resolveConfig()` 在缺省时用它兜底。 */
@@ -103,6 +123,8 @@ export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   unitJaccardStop: 0.85,
   citationCollapseRatio: 0.5,
   reportIncludeDraft: false,
+  allowedSources: Object.freeze([]),
+  credentialsFile: '',
 })
 
 /**
@@ -153,9 +175,39 @@ function resolveMode(value: unknown): Mode {
  * `retrievalTools` 放宽成 `readonly string[]`：`DEFAULT_CONFIG` 是冻结的，
  * 调用方（以及测试）会把 `ResolvedConfig` 再传回来做“改一个字段”的派生。
  */
-export type ConfigInput = Partial<Omit<Config, 'retrievalTools'>> & {
+export type ConfigInput = Partial<Omit<Config, 'retrievalTools' | 'allowedSources'>> & {
   /** 可选的检索工具名列表；为空数组时退回默认列表。 */
   readonly retrievalTools?: readonly string[]
+  /** 可选的来源范围；允许带协议/路径/`www.`，会被归一化成域名。 */
+  readonly allowedSources?: readonly string[]
+}
+
+/**
+ * 归一化配置里的来源范围列表。
+ *
+ * 容忍各种写法（`https://www.nature.com/x`、`Nature.COM`），非法项只告警不中断：
+ * 配置写错一项不应该让整个来源范围失效。
+ *
+ * @param input - 用户写的域名列表；可能含 `www.`、协议、路径或重复项。
+ * @param warn - 告警回调，用于把被忽略的项报告给用户。
+ * @returns 去重后的域名数组（冻结）；全部非法或为空时返回默认值（不限制）。
+ * @example
+ * // 本文件内可直接调用（未导出）
+ * normalizeDomains(['https://WWW.Nature.com/x', 'nature.com', 'nope'], () => {})
+ * // => ['nature.com']
+ */
+function normalizeDomains(input: readonly string[] | undefined, warn: (message: string) => void): readonly string[] {
+  if (!Array.isArray(input) || input.length === 0) return DEFAULT_CONFIG.allowedSources
+  const hosts: string[] = []
+  for (const raw of input) {
+    const host = normalizeHost(String(raw))
+    if (host === undefined) {
+      warn(`allowedSources 里的 "${String(raw)}" 不是合法域名，已忽略`)
+      continue
+    }
+    if (!hosts.includes(host)) hosts.push(host)
+  }
+  return hosts.length === 0 ? DEFAULT_CONFIG.allowedSources : Object.freeze(hosts)
 }
 
 /**
@@ -205,5 +257,7 @@ export function resolveConfig(
     unitJaccardStop: clamp(source.unitJaccardStop ?? NaN, 0.1, 1, DEFAULT_CONFIG.unitJaccardStop),
     citationCollapseRatio: clamp(source.citationCollapseRatio ?? NaN, 0, 1, DEFAULT_CONFIG.citationCollapseRatio),
     reportIncludeDraft: source.reportIncludeDraft ?? DEFAULT_CONFIG.reportIncludeDraft,
+    allowedSources: normalizeDomains(source.allowedSources, warn),
+    credentialsFile: (source.credentialsFile ?? DEFAULT_CONFIG.credentialsFile).trim(),
   })
 }

@@ -10,6 +10,11 @@
  *
  * 为什么挂在 turn-stopping 上：这是“内容即将离开机器、但还没到用户手里”的唯一时机，
  * 且 steer 会让 agent 机器重读 inbox 再跑一步 —— 正好是“退回重写”需要的语义。
+ *
+ * 来源范围（`@站点` / `/citeloop-source` / 配置 `allowedSources`）在回合开始时算一次，
+ * 同时作用于取证（范围外的地址不抓、不请求凭据）、验证（判 `source-blocked`）与决策
+ * （该站点一个可读来源都没有 → 熔断 `source-policy-unmet`）。
+ *
  * 详见 `dsh-citeloop/proposal.md`。
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -28,6 +33,7 @@ import {
   logError,
   logEvidence,
   logPass,
+  logPolicy,
   logReady,
   logRewrite,
   logStage,
@@ -42,10 +48,12 @@ import { EvidenceRegistry, evidenceFromTool } from './sources.ts'
 import { TurnState } from './state.ts'
 import type { SessionState } from './state.ts'
 import { registerCiteLoopCommand } from './command.ts'
-import { lastAssistantText } from './messages.ts'
+import { lastAssistantText, lastUserDirectives } from './messages.ts'
 import { registerCiteLoopTools } from './tools.ts'
 import { failureTokens, failingVerdicts } from './verify.ts'
-import type { AbortCause } from './types.ts'
+import { describePolicy, hostOf, isHostAllowed, mergePolicies } from './policy.ts'
+import type { AbortCause, SourceDoc, SourcePolicy } from './types.ts'
+import { VERSION } from './version.ts'
 
 // 把 CiteLoop 注入的消息来源注册进类型系统。
 // 没有这段 `declare module`，`{ kind: 'citeloop' }` 不是合法的 `MessageSource`
@@ -61,6 +69,9 @@ export const name = 'citeloop'
 
 /** 配置 schema 的再导出：cordis 加载器用它校验并补全 `config`。 */
 export { Config } from './config.ts'
+
+/** 版本号（严格 SemVer 2.0.0），与 `package.json` 的 `version` 保持一致。 */
+export { VERSION } from './version.ts'
 
 /** 依赖的服务：没有 tools 服务就不激活，避免 `ctx.tools` 为 undefined。 */
 export const inject = ['tools']
@@ -112,14 +123,16 @@ export function apply(ctx: Context, config: CiteLoopConfig): void {
   // 所以用 ctx.inject 等它就绪，而不是写进 `inject` 数组——
   // 写进去的话，缺这个服务的部署里整个插件会一直停在 PENDING。
   ctx.inject(['commands'], (scope) => {
-    registerCiteLoopCommand(scope.commands, options)
+    registerCiteLoopCommand(scope.commands, options, turns)
   })
 
   // ---- 证据旁路：检索类工具的结果留一份，供“检索不足 vs 生成不忠实”的判断 --------
   ctx.on('tools/post-execute', async (exec, result, next) => {
     if (exec.agent !== undefined && !result.isError && options.retrievalTools.includes(exec.name)) {
       const doc = evidenceFromTool(exec.name, exec.arguments, result.content)
-      if (doc !== undefined) {
+      // 限定来源时，范围外的材料不进证据池：否则重写阶段会把“禁止的站点”
+      // 当成可用依据贴给模型，等于用证据池绕过了用户的约束。
+      if (doc !== undefined && evidenceAllowed(doc, resolvePolicy(exec.agent, turns, options))) {
         evidence.record(exec.agent.session, doc)
         logEvidence(exec.name, doc.label)
       }
@@ -151,9 +164,10 @@ export function apply(ctx: Context, config: CiteLoopConfig): void {
   // 装配日志：这行是“插件到底有没有被 --patch 装上”的唯一可见证据。
   // `plugin-loaded` 这个英文标记同时被 dshRunner.py 识别，用来打印成功横幅。
   logReady(
-    `mode=${options.mode} · 覆盖率阈值=${options.coverageThreshold.toFixed(2)} · `
+    `CiteLoop v${VERSION} · mode=${options.mode} · 覆盖率阈值=${options.coverageThreshold.toFixed(2)} · `
     + `最多重写=${String(options.maxAttempts)} 次 · 工具=citeloop_check · `
-    + `命令=/citeloop, /citeloop-report · `
+    + `命令=/citeloop, /citeloop-report, /citeloop-source · `
+    + `来源范围=${describePolicy({ domains: options.allowedSources })} · `
     + `详细日志=${options.verbose ? '开' : '关'}`,
   )
   ctx.logger.warn('[citeloop] The plugin has been successfully loaded and the verification closed loop is ready.')
@@ -220,7 +234,12 @@ async function checkBeforeStopping(
 
   logTurn(turn, draft.length)
 
-  const { report } = await verifyText(draft, options, undefined, logStage)
+  // 本轮的来源范围：用户最近一条消息里的 `@站点` > 会话级设定（/citeloop-source）> 配置基线。
+  // 逐回合重新计算，这样用户换个 `@站点` 立刻生效，而会话级设定又不会被单条消息抹掉。
+  const policy = resolvePolicy(agent, turns, options)
+  logPolicy(policy)
+
+  const { report } = await verifyText(draft, options, undefined, logStage, policy)
   logVerdicts(report)
 
   const previous: AttemptMemory = {
@@ -228,7 +247,12 @@ async function checkBeforeStopping(
     density: state.density,
     rewrites: state.rewrites,
   }
-  const decision = decide({ report, config: options, evidence: evidence.get(session), previous })
+  const decision = decide({
+    report,
+    config: options,
+    evidence: evidence.get(session).filter((doc) => evidenceAllowed(doc, policy)),
+    previous,
+  })
   const failing = failingVerdicts(report).map((verdict) => verdict.unit.id)
 
   if (decision.kind === 'pass') {
@@ -274,6 +298,52 @@ async function checkBeforeStopping(
     source: CONTEXT_SOURCE,
   }))
   logDebug(`已把熔断说明注入模型（${formatMs(Date.now() - started)}）`)
+}
+
+/**
+ * 算出本轮生效的来源范围。
+ *
+ * 优先级：用户最近一条消息里的 `@站点` → 会话级 `/citeloop-source` → 配置里的
+ * `allowedSources`。取“第一个非空”而不是并集：并集会让限制越叠越松，
+ * 而用户写 `@站点` 的本意是收紧。
+ *
+ * @param agent - 正在结束回合的 agent；从 `session.deriveMessages()` 读用户消息。
+ * @param turns - 会话级状态仓库，保存 `/citeloop-source` 设定的域名。
+ * @param options - 解析后的配置；`allowedSources` 是配置级基线。
+ * @returns 本轮生效的策略；三者都为空时返回 `{ domains: [] }`（不限制）。
+ * @example
+ * // 用户在消息里写“只用 @nature.com”，配置里也配了 science.org
+ * resolvePolicy(agent, turns, options)
+ * // 预期：{ domains: ['nature.com'] }（当回合的声明优先）
+ */
+function resolvePolicy(
+  agent: Agent,
+  turns: TurnState,
+  options: ReturnType<typeof resolveConfig>,
+): SourcePolicy {
+  return mergePolicies(
+    { domains: lastUserDirectives(agent.session.deriveMessages()) },
+    { domains: turns.policyOf(agent.session) },
+    { domains: options.allowedSources },
+  )
+}
+
+/**
+ * 判断一份证据是否在允许的来源范围内。
+ *
+ * 没有 URL 的证据（例如搜索结果的汇总片段）在限定来源时一律视为“无法证明属于允许站点”，
+ * 因此被排除——宁可少给材料，也不给错材料。
+ *
+ * @param doc - 检索期捕获的证据。
+ * @param policy - 本轮生效的来源范围。
+ * @returns 策略为空时恒为 `true`；否则只有 URL 主机名命中白名单（含子域）才为 `true`。
+ * @example
+ * evidenceAllowed({ label: 'web_fetch', url: 'https://nature.com/x', ... }, { domains: ['nature.com'] }) // true
+ * evidenceAllowed({ label: 'web_search', ... }, { domains: ['nature.com'] }) // false（没有 URL）
+ */
+function evidenceAllowed(doc: SourceDoc, policy: SourcePolicy): boolean {
+  if (policy.domains.length === 0) return true
+  return isHostAllowed(hostOf(doc.url ?? ''), policy)
 }
 
 /**
@@ -343,6 +413,8 @@ function causeHint(cause: AbortCause): string {
       return '以及哪些句子仍未被来源支持'
     case 'citation-collapse':
       return '并说明为什么不能靠删掉引用让数字变好看'
+    case 'source-policy-unmet':
+      return '以及需要用户用哪种方式提供该站点的访问权限（登录、订阅或导出正文）'
     case 'unfaithful':
     default:
       return '以及需要哪类一手材料（论文、官方文档、数据集）才能支撑'

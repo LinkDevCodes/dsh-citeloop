@@ -18,6 +18,7 @@ import type { Decision, SourceDoc, VerificationReport } from './types.ts'
 import type { ResolvedConfig } from './config.ts'
 import { failingVerdicts, failureTokens } from './verify.ts'
 import { coverageOf, jaccard } from './text.ts'
+import { describePolicy, hostOf, isHostAllowed } from './policy.ts'
 import { buildFeedback } from './feedback.ts'
 
 /** 上一次尝试留下的记忆，用于收敛与规避检测。 */
@@ -76,20 +77,45 @@ function hasUsableEvidence(report: VerificationReport, evidence: readonly Source
 }
 
 /**
+ * 判断“限定站点”这件事是否已经兑现。
+ *
+ * 用户写 `@nature.com` 的本意是“这篇回答必须用这个站点的内容”，
+ * 所以至少要有一份**该站点上、且抓取成功**的来源被真正引用。
+ * 一份都没有 → 继续重写毫无意义（模型要么在编，要么根本读不到该站点），
+ * 应当带原因交还给用户，而不是让它悄悄换成别的站点。
+ *
+ * @param report - L3 验证报告；`report.policy` 是本轮生效的来源范围。
+ * @returns 策略为空时恒为 `true`；否则只有存在“允许站点上的可读来源”时才为 `true`。
+ * @example
+ * // 报告里只引用了 example.com，而本轮限定 nature.com
+ * policySatisfied(report) // false → 决策层熔断 source-policy-unmet
+ */
+function policySatisfied(report: VerificationReport): boolean {
+  if (report.policy.domains.length === 0) return true
+  return report.units.some((verdict) =>
+    verdict.evidence.some(
+      (doc) => doc.status === 'available' && isHostAllowed(hostOf(doc.url ?? ''), report.policy),
+    ),
+  )
+}
+
+/**
  * 做出决策。
  *
  * 判断顺序是有意安排的：先处理“根本没坏”的情况，再处理规避与不收敛，
  * 最后才决定是否重写——避免在不该重试的时候重试。
  * 实际顺序（即行为优先级，调整顺序等于改变产品行为）：
  *   1. `mode=off` → pass
- *   2. 无单元 + `requireCitations` + 零引用 → abort(citation-collapse)
- *   3. 无单元 → pass；`allSupported` → pass
- *   4. 引用密度骤降（且上一轮密度 > 0.05）→ abort(citation-collapse)
- *   5. 失败单元相似度 > `unitJaccardStop` → abort(unstable-iteration)
- *   6. 已重写次数 ≥ `maxAttempts` → abort(attempts-exhausted)
- *   7. 没有可用证据 → abort(insufficient-retrieval)
- *   8. `mode=mark` → annotate；`maxAttempts=0` → abort(unfaithful)
- *   9. 其余 → rewrite（附反馈包）
+ *   2. 无单元 + 指定了来源范围 → abort(source-policy-unmet)
+ *   3. 无单元 + `requireCitations` + 零引用 → abort(citation-collapse)；无单元 → pass
+ *   4. `allSupported` → pass
+ *   5. 指定了来源范围但没有抓到该站点的任何可读内容 → abort(source-policy-unmet)
+ *   6. 引用密度骤降（且上一轮密度 > 0.05）→ abort(citation-collapse)
+ *   7. 失败单元相似度 > `unitJaccardStop` → abort(unstable-iteration)
+ *   8. 已重写次数 ≥ `maxAttempts` → abort(attempts-exhausted)
+ *   9. 没有可用证据 → abort(insufficient-retrieval)
+ *  10. `mode=mark` → annotate；`maxAttempts=0` → abort(unfaithful)
+ *  11. 其余 → rewrite（附反馈包）
  *
  * @param input - 报告、配置、检索证据与上一轮尝试记忆。
  * @returns 四种动作之一；`rewrite` 时额外带可直接注入模型的 `feedback` 正文。
@@ -106,6 +132,15 @@ export function decide(input: DecideInput): Decision {
   }
   // 没有任何带引用的陈述：要么这篇回答不需要引用，要么作者一个引用都没写。
   if (report.units.length === 0) {
+    // 用户声明了“只许用某站点”，而草稿一条可核验引用都没有 → 约束没兑现，直接熔断。
+    // 这里不复用下面的 requireCitations 分支，因为两者的原因不同（缺引用 vs 缺指定来源）。
+    if (report.policy.domains.length > 0) {
+      return {
+        kind: 'abort',
+        cause: 'source-policy-unmet',
+        reason: `本轮${describePolicy(report.policy)}，但草稿里没有可核验的引用，无法证明用了该站点的内容`,
+      }
+    }
     if (config.requireCitations && report.stats.citations === 0) {
       return {
         kind: 'abort',
@@ -117,6 +152,15 @@ export function decide(input: DecideInput): Decision {
   }
   if (report.allSupported) {
     return { kind: 'pass', reason: `全部 ${String(report.stats.supported)} 条陈述均通过确定性校验` }
+  }
+  // 限定站点上没有任何可读内容：多半是没登录/没权限/抓不到，
+  // 这种情况下重写只会逼模型编造，必须先让人去解决访问条件。
+  if (!policySatisfied(report)) {
+    return {
+      kind: 'abort',
+      cause: 'source-policy-unmet',
+      reason: `本轮${describePolicy(report.policy)}，但没有抓到任何来自该站点的内容（可能需要登录或权限）`,
+    }
   }
   // 规避检测：引用密度相比上一轮腰斩，说明它是靠“删引用”而不是“修内容”通过的。
   if (previous !== undefined && previous.density > 0.05) {

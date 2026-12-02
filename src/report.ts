@@ -20,6 +20,7 @@
  */
 import type { FailKind, SourceDoc, UnitStatus, UnitVerdict, VerificationReport } from './types.ts'
 import { describeFailure } from './feedback.ts'
+import { describePolicy } from './policy.ts'
 import { truncate } from './text.ts'
 
 /** 报告默认标题。 */
@@ -91,6 +92,15 @@ const FAILURE_GUIDE: Readonly<Record<FailKind, FailureGuide>> = {
     meaning: '作者-年份形式的引用与来源对不上，来源中没有出现该作者。',
     fix: '核对作者与年份；引用错位时改指正确的来源。',
   },
+  'source-forbidden': {
+    meaning: '引用的来源需要登录或权限才能访问，本次没有读到正文，因此内容无法核对。',
+    fix: '为该站点配置访问凭据（见 README 的「需要登录的站点」），或改用公开可读的来源；'
+      + '若是用户自己的账号，请先让用户提供访问方式。',
+  },
+  'source-blocked': {
+    meaning: '引用的来源不在本轮允许的站点范围内（用户用 `@站点` 或 `/citeloop-source` 限定了来源）。',
+    fix: '改引允许站点上的材料；若允许站点需要登录，先解决访问权限，不要改用其它站点顶替。',
+  },
 }
 
 /**
@@ -155,6 +165,10 @@ function sourceStatusLabel(status: SourceDoc['status']): string {
       return '无法访问'
     case 'empty':
       return '无有效正文'
+    case 'forbidden':
+      return '需要登录或权限'
+    case 'blocked':
+      return '不在允许的来源范围'
   }
 }
 
@@ -438,6 +452,7 @@ function renderBasics(report: VerificationReport, options: MarkdownReportOptions
     '| --- | --- |',
     `| 报告生成时间 | ${formatTimestamp(now)} |`,
     `| 运行模式 | ${escapeCell(mode)} |`,
+    `| 来源范围 | ${escapeCell(describePolicy(report.policy))} |`,
     `| 关键词覆盖率阈值 | ${threshold} |`,
     `| 草稿规模 | ${String(report.draft.length)} 字，${String(report.stats.sentences)} 句 |`,
     `| 参与判定的陈述 | ${String(report.stats.units)} 条 |`,
@@ -684,6 +699,7 @@ function renderRules(): string {
     '| 专有名词校验 | 英文缩写、驼峰名称、引号内名称必须出现在来源中 | 防止出现来源里根本没有的产品名、模型名、数据集名 |',
     '| 关键词覆盖率 | 草稿句与来源正文的关键词重合比例 | 比例过低说明引用来源可能与该句主题无关；阈值默认 0.35，可在配置中调整 |',
     '| 引用指向性 | 作者-年份引用要求来源中出现该作者 | 防止引用错位到无关文献 |',
+    '| 来源范围 | 引用地址的主机必须落在允许的站点内 | 用户用 `@站点`、`/citeloop-source` 或配置 `allowedSources` 限定来源时生效；范围外的来源不会被当作依据 |',
     '',
     '### 结论用词',
     '',
@@ -692,6 +708,7 @@ function renderRules(): string {
     '- **缺少支撑**：至少一项检查未通过，需要人工修改。',
     '- **来源不可达**：引用的来源全部无法访问，无法核对。',
     '- **已跳过**：句子过短，不足以判定，不计入失败。',
+    '- 来源需要登录或权限、或不在允许范围内时，同样判为「缺少支撑」，并单独标出原因。',
     '',
     '### 失败类型',
     '',
@@ -700,6 +717,8 @@ function renderRules(): string {
     'no-source',
     'source-unreachable',
     'source-empty',
+    'source-forbidden',
+    'source-blocked',
     'numeric-missing',
     'entity-missing',
     'keyword-overlap-low',

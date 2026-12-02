@@ -7,6 +7,7 @@
  */
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { blocksToText } from './text.ts'
+import { parseSourceDirectives } from './policy.ts'
 
 /**
  * 取最后一条 assistant 消息的纯文本。
@@ -37,4 +38,33 @@ export function lastAssistantText(messages: readonly Message[]): string {
     }
   }
   return ''
+}
+
+/**
+ * 取最后一条**真实用户消息**里的 `@站点` 声明。
+ *
+ * 为什么不是“整段会话扫描”：`@站点` 是“这一轮只许用这个网站”的临时约束，
+ * 扫全会话会让一次声明永久生效。所以只取用户最后一次发话的那一条。
+ *
+ * 为什么要跳过 `source.kind === 'citeloop'`：插件自己也会用 `agent.steer()`
+ * 注入 user 消息（重写反馈包里有“【来源范围】…”字样），那不是用户说的，
+ * 若参与解析就会把约束自我强化成别的站点集合。
+ *
+ * @param messages - 会话的有效历史，通常来自 `agent.session.deriveMessages()`。
+ * @returns 去重后的域名列表（按出现顺序）；用户没写 `@站点` 时返回空数组。
+ * @example
+ * // 用户输入：“请只用 @nature.com 的论文写一段综述”
+ * lastUserDirectives(agent.session.deriveMessages()) // ['nature.com']
+ * @example
+ * // 用户只发了普通问题
+ * lastUserDirectives(agent.session.deriveMessages()) // []
+ */
+export function lastUserDirectives(messages: readonly Message[]): readonly string[] {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message === undefined || message.role !== 'user') continue
+    if (message.source.kind === 'citeloop') continue
+    return parseSourceDirectives(blocksToText(message.content))
+  }
+  return []
 }

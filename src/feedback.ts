@@ -14,6 +14,7 @@ import type { Failure, SourceDoc, VerificationReport } from './types.ts'
 import type { ResolvedConfig } from './config.ts'
 import { coverageOf, truncate } from './text.ts'
 import { failingVerdicts } from './verify.ts'
+import { describePolicy } from './policy.ts'
 
 /**
  * 把失败类型枚举翻译成面向模型/用户的中文短语。
@@ -43,6 +44,10 @@ export function describeFailure(failure: Failure): string {
       return '关键词覆盖率不足'
     case 'citation-mismatch':
       return '引用指向错配'
+    case 'source-forbidden':
+      return '来源需要登录或权限不足'
+    case 'source-blocked':
+      return '来源不在允许范围内'
   }
 }
 
@@ -100,6 +105,12 @@ export function buildFeedback(
   const lines: string[] = []
   lines.push('【引用校验未通过】上一版回答中有陈述无法被其引用来源支撑。请**只重写下列句子**，不要改动其余内容。')
   lines.push('')
+  // 来源范围必须写在最前面：它是本轮最硬的约束，模型最容易犯的错就是“换个能打开的站点”。
+  if (report.policy.domains.length > 0) {
+    lines.push(`【来源范围】本轮${describePolicy(report.policy)}。`)
+    lines.push('不得引用其它站点的材料；若该站点需要登录或订阅，请在回答中说明需要用户提供访问方式，**不要**为了凑引用而改用其它站点。')
+    lines.push('')
+  }
   for (const verdict of failing) {
     lines.push(`### ${verdict.unit.id}（原句）`)
     lines.push(`> ${truncate(verdict.unit.sentence, 400)}`)
@@ -111,6 +122,11 @@ export function buildFeedback(
     }
     if (verdict.status === 'unreachable') {
       lines.push('- 处理要求：该来源本轮确实取不到。请把它替换成检索上下文里可用的来源，或删除这条陈述。')
+    }
+    // 需要登录/权限的来源要特殊说明：不是“内容不对”，而是“还没读到”，
+    // 所以处理动作是换访问方式或交还用户，而不是改写成别的说法。
+    if (verdict.failures.some((failure) => failure.kind === 'source-forbidden')) {
+      lines.push('- 处理要求：该来源需要登录或权限，本轮读不到正文。请删除依赖它的陈述，或说明需要用户提供访问方式；不要改成无出处的泛泛表述。')
     }
     const doc = bestEvidence(verdict.unit.prose, [...evidence, ...verdict.evidence], config)
     if (doc !== undefined) {

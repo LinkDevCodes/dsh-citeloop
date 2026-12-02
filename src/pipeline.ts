@@ -7,12 +7,13 @@
  * 钩子（`index.ts`）与工具（`tools.ts`）都走这里，保证
  * “模型自己调工具预检”和“回合结束时自动校验”用的是同一套口径。
  */
-import type { SourceDoc, SourceOrigin, VerificationReport } from './types.ts'
+import type { SourceDoc, SourceOrigin, SourcePolicy, VerificationReport } from './types.ts'
 import type { ResolvedConfig } from './config.ts'
 import { buildUnits, extract } from './extract.ts'
-import { resolveUnits } from './sources.ts'
+import { fetchSource, resolveUnits } from './sources.ts'
 import { describeFailure } from './feedback.ts'
 import { verifyDraft } from './verify.ts'
+import { describePolicy } from './policy.ts'
 import { truncate } from './text.ts'
 
 /**
@@ -21,7 +22,12 @@ import { truncate } from './text.ts'
  * 之所以做成参数而不是直接 import：离线自检与单测不访问网络，
  * 同时生产代码仍走默认实现，不需要任何分支开关。
  */
-export type FetchImpl = (url: string, config: ResolvedConfig, origin: SourceOrigin) => Promise<SourceDoc>
+export type FetchImpl = (
+  url: string,
+  config: ResolvedConfig,
+  origin: SourceOrigin,
+  policy?: SourcePolicy,
+) => Promise<SourceDoc>
 
 /**
  * 单个流水线阶段的观测事件。
@@ -61,6 +67,7 @@ export interface PipelineResult {
  * @param config - 解析后的配置（阈值、抓取上限、超时）。
  * @param fetchImpl - 可选的抓取实现；离线测试时替换它即可避免真实网络请求。
  * @param onStage - 可选的阶段回调，用于把每层的耗时/计数打到控制台。
+ * @param policy - 本轮的来源范围；非空时范围外的地址不会被请求，结果里会记为 `blocked`。
  * @returns 验证报告与草稿中的引用标记总数。
  * @example
  * const { report, citations } = await verifyText(draft, config, undefined, (stage) => {
@@ -73,6 +80,7 @@ export async function verifyText(
   config: ResolvedConfig,
   fetchImpl?: FetchImpl,
   onStage?: StageListener,
+  policy: SourcePolicy = { domains: [] },
 ): Promise<PipelineResult> {
   let started = Date.now()
   const extraction = extract(text)
@@ -88,27 +96,31 @@ export async function verifyText(
   })
 
   started = Date.now()
-  const units = fetchImpl === undefined
-    ? await resolveUnits(rawUnits, extraction.references, config)
-    : await resolveUnits(rawUnits, extraction.references, config, fetchImpl)
+  const units = await resolveUnits(rawUnits, extraction.references, config, fetchImpl ?? fetchSource, policy)
   // 不可达来源要单独计数：它是“检索不足”与“生成不忠实”的分界证据。
+  // 需要登录（forbidden）与被范围拦下（blocked）同样单独计数，
+  // 它们的处理动作都不是“重写句子”。
   let available = 0
   let unreachable = 0
+  let forbidden = 0
+  let blocked = 0
   for (const unit of units) {
     for (const source of unit.sources) {
       if (source.status === 'available') available += 1
+      else if (source.status === 'forbidden') forbidden += 1
+      else if (source.status === 'blocked') blocked += 1
       else unreachable += 1
     }
   }
   onStage?.({
     stage: 'sources',
     ms: Date.now() - started,
-    detail: { available, unreachable, units: units.length },
+    detail: { available, unreachable, forbidden, blocked, units: units.length },
   })
 
   started = Date.now()
   const resolved = units.reduce((sum, unit) => sum + (unit.sources.length > 0 ? unit.citations.length : 0), 0)
-  const report = verifyDraft(text, units, extraction.citations.length, resolved, config)
+  const report = verifyDraft(text, units, extraction.citations.length, resolved, config, policy)
   onStage?.({
     stage: 'verify',
     ms: Date.now() - started,
@@ -142,12 +154,17 @@ export function summarizeReport(report: VerificationReport): string {
   const kinds = Object.entries(stats.byKind)
     .map(([kind, count]) => `${kind}:${String(count)}`)
     .join(', ')
-  return [
+  const parts = [
     `单元 ${String(stats.units)}（supported ${String(stats.supported)} / partial ${String(stats.partial)} / unsupported ${String(stats.unsupported)} / unreachable ${String(stats.unreachable)} / skipped ${String(stats.skipped)}）`,
     `引用 ${String(stats.citations)} 条，已解析 ${String(stats.resolvedCitations)} 条`,
     `密度 ${report.citationDensity.toFixed(2)}/千词`,
     kinds.length === 0 ? '无失败' : `失败类型 { ${kinds} }`,
-  ].join('；')
+  ]
+  // 只有在用户真的限定了站点时才提这一句，否则会给所有报告加噪音。
+  if (report.policy.domains.length > 0) {
+    parts.unshift(`来源范围 ${describePolicy(report.policy)}`)
+  }
+  return parts.join('；')
 }
 
 /**

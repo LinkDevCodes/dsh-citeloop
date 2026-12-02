@@ -23,7 +23,10 @@ import type { ResolvedConfig } from './config.ts'
 import { formatMs, logDebug, logReport, logStage, logVerdicts } from './log.ts'
 import { lastAssistantText } from './messages.ts'
 import { formatReport, summarizeReport, verifyText } from './pipeline.ts'
+import { describePolicy, mergePolicies, normalizeHost } from './policy.ts'
 import { renderMarkdownReport } from './report.ts'
+import type { TurnState } from './state.ts'
+import type { SourcePolicy } from './types.ts'
 
 /** 命令名（不带前导斜杠）；用户在输入框里输入 `/citeloop` 触发简版结论。 */
 export const COMMAND_NAME = 'citeloop'
@@ -31,8 +34,17 @@ export const COMMAND_NAME = 'citeloop'
 /** 命令名（不带前导斜杠）；输入 `/citeloop-report` 触发 Markdown 报告。 */
 export const REPORT_COMMAND_NAME = 'citeloop-report'
 
+/** 命令名（不带前导斜杠）；输入 `/citeloop-source` 设定本会话只允许引用哪些站点。 */
+export const SOURCE_COMMAND_NAME = 'citeloop-source'
+
 /** 不带参数时校验上一条回答的关键字，写成 `last` 更利于发现（也可直接回车）。 */
 const LAST_KEYWORD = 'last'
+
+/** `/citeloop-source` 用来“取消限制”的字面量。 */
+const CLEAR_KEYWORDS = ['clear', 'reset', 'off', 'none', '取消', '清除']
+
+/** `/citeloop-source` 用来“查看当前限制”的字面量。 */
+const SHOW_KEYWORDS = ['show', 'status', '查看', '状态']
 
 /** 取文本的结果：草稿正文 + 它是不是“上一条回答”。 */
 interface DraftSelection {
@@ -90,6 +102,27 @@ function emptyDraftMessage(commandName: string, useLast: boolean): string {
 }
 
 /**
+ * 取命令执行时的来源范围。
+ *
+ * 命令没有“用户消息里的 `@站点`”这一层（用户是在敲命令，不是在提问），
+ * 所以只取会话级设定与配置基线，规则与钩子里的 `resolvePolicy()` 对齐。
+ *
+ * @param invocation - 命令调用上下文；用它的 `agent.session` 作会话键。
+ * @param config - 解析后的配置；`allowedSources` 是基线。
+ * @param turns - 会话级状态仓库。
+ * @returns 生效的来源范围；两者都为空时返回 `{ domains: [] }`。
+ * @example
+ * // /citeloop-source nature.com 之后
+ * sessionPolicy(invocation, config, turns) // { domains: ['nature.com'] }
+ */
+function sessionPolicy(invocation: CommandInvocation, config: ResolvedConfig, turns: TurnState): SourcePolicy {
+  return mergePolicies(
+    { domains: turns.policyOf(invocation.agent.session) },
+    { domains: config.allowedSources },
+  )
+}
+
+/**
  * `/citeloop` 的执行体：取文本 → 跑 `verifyText` → 把屏幕摘要回填给输入框。
  *
  * 失败一律以 `kind: 'error'` 返回而不是抛异常：`error` 会作为一条提示显示给用户，
@@ -97,6 +130,7 @@ function emptyDraftMessage(commandName: string, useLast: boolean): string {
  *
  * @param invocation - 命令调用上下文，提供 agent、原始输入与取消信号。
  * @param config - 解析后的配置；阈值、抓取预算、超时都取自它。
+ * @param turns - 会话级状态仓库；用于取 `/citeloop-source` 设定的来源范围。
  * @returns `success` 携带单行摘要 + 逐单元明细；`error` 携带一句可读的原因。
  * @example
  * // 直接回车：校验上一条回答
@@ -105,7 +139,11 @@ function emptyDraftMessage(commandName: string, useLast: boolean): string {
  * // 粘贴草稿：只校验这段文本
  * // /citeloop 据 [1]，该服务 P99 为 1200ms。\n\n[1] ... https://example.com/report
  */
-async function executeCheckCommand(invocation: CommandInvocation, config: ResolvedConfig): Promise<CommandResult> {
+async function executeCheckCommand(
+  invocation: CommandInvocation,
+  config: ResolvedConfig,
+  turns: TurnState,
+): Promise<CommandResult> {
   const draft = readDraft(invocation)
   if (draft.text.trim().length === 0) {
     return { kind: 'error', text: emptyDraftMessage(COMMAND_NAME, draft.useLast) }
@@ -118,7 +156,8 @@ async function executeCheckCommand(invocation: CommandInvocation, config: Resolv
 
   const started = Date.now()
   logDebug(`/citeloop 被调用（${draft.useLast ? '校验上一条回答' : '校验给定文本'}，${String(draft.text.length)} 字）`)
-  const { report } = await verifyText(draft.text, config, undefined, logStage)
+  const policy = sessionPolicy(invocation, config, turns)
+  const { report } = await verifyText(draft.text, config, undefined, logStage, policy)
   logVerdicts(report)
 
   const head = report.allSupported ? '引用校验通过' : '引用校验未通过'
@@ -142,6 +181,7 @@ async function executeCheckCommand(invocation: CommandInvocation, config: Resolv
  *
  * @param invocation - 命令调用上下文，提供 agent、原始输入与取消信号。
  * @param config - 解析后的配置；`reportIncludeDraft` 决定是否附上草稿原文。
+ * @param turns - 会话级状态仓库；用于取 `/citeloop-source` 设定的来源范围。
  * @returns `success` 携带整份 Markdown（以 `# CiteLoop 引用校验报告` 开头）；
  * `error` 携带一句可读的原因（无文本 / 已取消 / 校验异常）。
  * @example
@@ -151,7 +191,11 @@ async function executeCheckCommand(invocation: CommandInvocation, config: Resolv
  * // 指定文本：为这段草稿生成报告
  * // /citeloop-report 据 [1]，2024 年该指标为 37%。\n\n[1] ... https://example.com/a
  */
-async function executeReportCommand(invocation: CommandInvocation, config: ResolvedConfig): Promise<CommandResult> {
+async function executeReportCommand(
+  invocation: CommandInvocation,
+  config: ResolvedConfig,
+  turns: TurnState,
+): Promise<CommandResult> {
   const draft = readDraft(invocation)
   if (draft.text.trim().length === 0) {
     return { kind: 'error', text: emptyDraftMessage(REPORT_COMMAND_NAME, draft.useLast) }
@@ -166,7 +210,7 @@ async function executeReportCommand(invocation: CommandInvocation, config: Resol
 
   let report: Awaited<ReturnType<typeof verifyText>>['report']
   try {
-    const result = await verifyText(draft.text, config, undefined, logStage)
+    const result = await verifyText(draft.text, config, undefined, logStage, sessionPolicy(invocation, config, turns))
     report = result.report
   } catch (error) {
     // 抓取超时之类的异常不应把命令变成一段无人解释的报错，转成 error 结果展示。
@@ -188,7 +232,91 @@ async function executeReportCommand(invocation: CommandInvocation, config: Resol
 }
 
 /**
- * 注册 `/citeloop` 与 `/citeloop-report` 两条命令。
+ * `/citeloop-source` 的执行体：设定 / 查看 / 取消“本会话只允许引用哪些站点”。
+ *
+ * 三种用法：
+ * - 空输入或 `show`：显示当前生效的来源范围（会话级设定 + 配置基线）；
+ * - `clear`：取消会话级限制；
+ * - 一串域名：归一化后写入会话级策略（跨回合生效，`@站点` 可在单回合内临时覆盖）。
+ *
+ * 为什么需要这条命令：`@站点` 只作用于当前这一轮，而“这个项目只许引用内部知识库”
+ * 这种约束是长期的；两条路径共用同一套匹配逻辑（`isHostAllowed`），行为一致。
+ *
+ * @param invocation - 命令调用上下文；用到 `rawInput`、`agent.session` 与取消信号。
+ * @param config - 解析后的配置；`allowedSources` 是配置级基线，用于展示与提示。
+ * @param turns - 会话级状态仓库，保存这次设定的域名。
+ * @returns `success` 携带一行确认/展示文本；域名非法等输入问题用 `error` 返回。
+ * @example
+ * // /citeloop-source nature.com science.org  → 之后所有回合只允许这两个站点
+ * // /citeloop-source clear                    → 取消限制
+ * // /citeloop-source                          → 显示当前限制
+ */
+function executeSourceCommand(
+  invocation: CommandInvocation,
+  config: ResolvedConfig,
+  turns: TurnState,
+): CommandResult {
+  const raw = invocation.rawInput.trim()
+  const lower = raw.toLowerCase()
+  const session = invocation.agent.session
+  const configured = describePolicy({ domains: config.allowedSources })
+
+  if (raw.length === 0 || SHOW_KEYWORDS.includes(lower)) {
+    const current = turns.policyOf(session)
+    return {
+      kind: 'success',
+      text: [
+        `本会话来源范围：${describePolicy({ domains: current })}`,
+        `配置基线：${configured}`,
+        '',
+        '设定方式：/citeloop-source nature.com science.org',
+        '取消方式：/citeloop-source clear',
+        '单回合限定：在输入框里写 @nature.com（只影响这一轮）',
+      ].join('\n'),
+    }
+  }
+
+  if (CLEAR_KEYWORDS.includes(lower)) {
+    turns.setPolicy(session, [])
+    logDebug('/citeloop-source 已取消会话级来源范围')
+    return { kind: 'success', text: `已取消会话级来源范围；当前生效：${configured}` }
+  }
+
+  const domains: string[] = []
+  const invalid: string[] = []
+  for (const token of raw.split(/[\s,，、]+/u)) {
+    if (token.length === 0) continue
+    const host = normalizeHost(token)
+    if (host === undefined) {
+      invalid.push(token)
+      continue
+    }
+    if (!domains.includes(host)) domains.push(host)
+  }
+  if (invalid.length > 0) {
+    return {
+      kind: 'error',
+      text: `这些不是合法域名：${invalid.join('、')}。示例：/citeloop-source nature.com`,
+    }
+  }
+  if (domains.length === 0) {
+    return { kind: 'error', text: '没有解析出域名。示例：/citeloop-source nature.com' }
+  }
+
+  turns.setPolicy(session, domains)
+  logDebug(`/citeloop-source 已设定会话级来源范围：${domains.join(', ')}`)
+  return {
+    kind: 'success',
+    text: [
+      `本会话来源范围已设为：${describePolicy({ domains })}。`,
+      '此后每轮校验都会拒绝其它站点的引用；需要登录的站点请按 README 配置凭据。',
+      '单回合想临时改，直接在消息里写 @站点。',
+    ].join('\n'),
+  }
+}
+
+/**
+ * 注册 `/citeloop`、`/citeloop-report` 与 `/citeloop-source` 三条命令。
  *
  * 只做“校验 + 呈现”，**不**修改回合状态、**不** steer 模型：
  * 用户明确点了名，就应当立刻看到一份确定性的检查结果，而不是被悄悄卷进重写循环。
@@ -198,21 +326,23 @@ async function executeReportCommand(invocation: CommandInvocation, config: Resol
  * 因此调用方不需要（也无法）手动反注册。
  *
  * @param commands - 命令注册表（`ctx.inject(['commands'], (scope) => scope.commands)` 拿到的实例）。
- * @param config - 解析后的配置；两条命令共用同一份。
+ * @param config - 解析后的配置；三条命令共用同一份。
+ * @param turns - 会话级状态仓库；`/citeloop-source` 写它，另两条读它。
  * @returns 无返回值。
  * @example
  * ```ts
  * // 在插件的 apply() 里，等 commands 服务就绪后注册
  * ctx.inject(['commands'], (scope) => {
- *   registerCiteLoopCommand(scope.commands, options)
+ *   registerCiteLoopCommand(scope.commands, options, turns)
  * })
  * ```
  * @example
- * // 用户输入（两种命令，两种输出）
+ * // 用户输入（三条命令，三种用途）
  * // /citeloop            → 屏幕摘要
  * // /citeloop-report     → Markdown 报告
+ * // /citeloop-source nature.com → 之后只允许引用该站点
  */
-export function registerCiteLoopCommand(commands: CommandRuntime, config: ResolvedConfig): void {
+export function registerCiteLoopCommand(commands: CommandRuntime, config: ResolvedConfig, turns: TurnState): void {
   commands.register({
     name: COMMAND_NAME,
     description: '校验草稿中的引用是否被来源支撑（CiteLoop）；不带参数时校验上一条回答',
@@ -220,7 +350,7 @@ export function registerCiteLoopCommand(commands: CommandRuntime, config: Resolv
       // 提示语会显示在输入框里，告诉用户这里既能粘一段文本，也能敲 last。
       hint: '[<待校验文本>|last]',
     },
-    handler: (invocation: CommandInvocation): Promise<CommandResult> => executeCheckCommand(invocation, config),
+    handler: (invocation: CommandInvocation): Promise<CommandResult> => executeCheckCommand(invocation, config, turns),
   })
   commands.register({
     name: REPORT_COMMAND_NAME,
@@ -228,9 +358,18 @@ export function registerCiteLoopCommand(commands: CommandRuntime, config: Resolv
     input: {
       hint: '[<待校验文本>|last]',
     },
-    handler: (invocation: CommandInvocation): Promise<CommandResult> => executeReportCommand(invocation, config),
+    handler: (invocation: CommandInvocation): Promise<CommandResult> => executeReportCommand(invocation, config, turns),
   })
-  logDebug(`已注册命令 /${COMMAND_NAME} 与 /${REPORT_COMMAND_NAME}`
+  commands.register({
+    name: SOURCE_COMMAND_NAME,
+    description: '设定本会话只允许引用哪些站点（CiteLoop）；不带参数显示当前设置',
+    input: {
+      hint: '[<域名…>|clear|show]',
+    },
+    handler: (invocation: CommandInvocation): CommandResult => executeSourceCommand(invocation, config, turns),
+  })
+  logDebug(`已注册命令 /${COMMAND_NAME}、/${REPORT_COMMAND_NAME} 与 /${SOURCE_COMMAND_NAME}`
     + `（/${COMMAND_NAME} 校验上一条回答，/${COMMAND_NAME} <文本> 校验给定文本，`
-    + `/${REPORT_COMMAND_NAME} 输出 Markdown 报告）`)
+    + `/${REPORT_COMMAND_NAME} 输出 Markdown 报告，`
+    + `/${SOURCE_COMMAND_NAME} <域名…> 限定来源范围）`)
 }

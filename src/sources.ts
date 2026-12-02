@@ -16,14 +16,44 @@
  * 也不决定“通过/不通过”，只负责把来源取到手并如实标注状态。
  */
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { ClaimUnit, SourceDoc, SourceOrigin } from './types.ts'
+import type { ClaimUnit, SourceDoc, SourceOrigin, SourcePolicy } from './types.ts'
 import type { CitationKey, RawUnit, ReferenceEntry } from './extract.ts'
 import { withSources } from './extract.ts'
 import type { ResolvedConfig } from './config.ts'
 import { blocksToText, collapseWhitespace, looksLikeHtml, stripHtml, truncate } from './text.ts'
+import { credentialFor } from './auth.ts'
+import { describePolicy, hostOf, isHostAllowed } from './policy.ts'
 
 /** 抓取单条 URL 的默认 UA。有些站点会对无 UA 请求直接返回 403。 */
 const USER_AGENT = 'CiteLoop/0.1 (citation verifier)'
+
+/**
+ * 登录墙/订阅墙的页面特征。
+ *
+ * 很多站点不用 401/403，而是返回 200 + 一页“请登录后查看全文”。
+ * 如果不识别，这类页面会因为正文过短被判成 `empty`（看起来像“抓取失败”），
+ * 用户就不知道真正该做的是提供凭据。
+ *
+ * 只在正文较短时判定（见 `looksLikeLoginWall`），避免把正文里恰好出现
+ * “sign in to continue” 的长文章误判成登录墙。
+ */
+const LOGIN_WALL_MARKERS = /(?:sign\s*in\s*to\s*(?:continue|view|read)|log\s*in\s*to\s*(?:continue|view|read)|subscribe\s*to\s*(?:continue|read)|create\s+a\s+free\s+account|请先登录|登录后(?:查看|阅读|继续)|订阅后(?:查看|阅读)|需要(?:登录|订阅|权限)|无权限访问|access\s+denied)/iu
+
+/** 登录墙判定只在短页面上生效的字数阈值。 */
+const LOGIN_WALL_MAX_CHARS = 3000
+
+/**
+ * 一次抓取实现的签名。
+ *
+ * `policy` 是可选的：注入的测试抓取器可以忽略它；
+ * 默认实现据它决定“拦下”还是“带凭据抓取”。
+ */
+export type SourceFetcher = (
+  url: string,
+  config: ResolvedConfig,
+  origin: SourceOrigin,
+  policy?: SourcePolicy,
+) => Promise<SourceDoc>
 
 /**
  * 检索证据登记簿。
@@ -134,15 +164,17 @@ export function evidenceFromTool(name: string, args: unknown, content: readonly 
  * @param url - 目标地址。
  * @param config - 只用 `fetchTimeoutMs` 与 `maxSourceChars`。
  * @param origin - 该地址来自正文内联链接、DOI 还是 arXiv，决定报告的出处。
- * @returns 一定返回 `SourceDoc`；失败时 `status` 为 `unreachable`/`empty` 且带 `error`。
+ * @param policy - 本轮的来源范围；为空表示不限制。范围外的地址不会被请求。
+ * @returns 一定返回 `SourceDoc`；失败时 `status` 为 `blocked`/`forbidden`/`unreachable`/`empty` 并带 `error`。
  * @example
- * const doc = await fetchSource('https://example.com/a', config, 'inline-url')
- * // doc.status === 'available' | 'unreachable' | 'empty'
+ * const doc = await fetchSource('https://example.com/a', config, 'inline-url', { domains: [] })
+ * // doc.status === 'available' | 'unreachable' | 'empty' | 'forbidden' | 'blocked'
  */
 export async function fetchSource(
   url: string,
   config: ResolvedConfig,
   origin: SourceOrigin = 'inline-url',
+  policy?: SourcePolicy,
 ): Promise<SourceDoc> {
   const base = {
     id: url,
@@ -151,12 +183,40 @@ export async function fetchSource(
     origin,
     retrievedAt: Date.now(),
   }
+  const host = hostOf(url)
+  const activePolicy: SourcePolicy = policy ?? { domains: [] }
+  // 范围外的地址一律不抓：既省时间，更重要的是不把登录凭据发给未被允许的站点。
+  if (!isHostAllowed(host, activePolicy)) {
+    return {
+      ...base,
+      text: '',
+      status: 'blocked',
+      error: `本轮${describePolicy(activePolicy)}，该地址不在允许范围内`,
+    }
+  }
+  const credential = host === undefined ? undefined : credentialFor(host)
   try {
     const response = await fetch(url, {
       redirect: 'follow',
       signal: AbortSignal.timeout(config.fetchTimeoutMs),
-      headers: { 'user-agent': USER_AGENT, accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5' },
+      headers: {
+        'user-agent': USER_AGENT,
+        accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
+        ...(credential?.headers ?? {}),
+      },
     })
+    // 401/403 是「需要登录/权限」的确定信号，必须与普通网络失败区分开：
+    // 前者的处理动作是“提供凭据”，后者才是“换来源或重试”。
+    if (response.status === 401 || response.status === 403) {
+      return {
+        ...base,
+        text: '',
+        status: 'forbidden',
+        error: credential === undefined
+          ? `HTTP ${String(response.status)}：该来源需要登录或权限不足，请配置凭据`
+          : `HTTP ${String(response.status)}：已加载凭据但被拒绝，凭据可能已过期或权限不足`,
+      }
+    }
     if (!response.ok) {
       return { ...base, text: '', status: 'unreachable', error: `HTTP ${String(response.status)}` }
     }
@@ -164,6 +224,11 @@ export async function fetchSource(
     // 先粗截断再清洗：有些页面正文有数 MB，先 strip 会白烧 CPU。
     const cleaned = looksLikeHtml(raw) ? stripHtml(raw.slice(0, config.maxSourceChars * 4)) : collapseWhitespace(raw)
     const text = truncate(cleaned, config.maxSourceChars)
+    // 302 到 /login、/sso 这类路径，等于“没凭据只给登录页”，按 forbidden 上报。
+    const redirectedToLogin = response.redirected && /login|signin|sign-in|sso|auth/iu.test(pathOf(response.url))
+    if (redirectedToLogin || looksLikeLoginWall(text)) {
+      return { ...base, text, status: 'forbidden', error: '该来源要求登录或订阅，当前没有可用凭据' }
+    }
     if (text.length < 20) {
       return { ...base, text, status: 'empty', error: '正文过短或为空' }
     }
@@ -172,6 +237,38 @@ export async function fetchSource(
     const message = error instanceof Error ? error.message : String(error)
     return { ...base, text: '', status: 'unreachable', error: message }
   }
+}
+
+/**
+ * 取 URL 的路径部分（失败时退回原串），用于判断重定向目标是不是登录页。
+ *
+ * @param url - 最终地址。
+ * @returns 路径与查询串；URL 不合法时返回原串。
+ * @example
+ * pathOf('https://site.com/sso/login?next=/a') // '/sso/login?next=/a'
+ */
+function pathOf(url: string): string {
+  try {
+    const parsed = new URL(url)
+    return `${parsed.pathname}${parsed.search}`
+  } catch {
+    return url
+  }
+}
+
+/**
+ * 判断抓到的正文是不是一页“请登录”。
+ *
+ * 两条条件同时成立才算：正文较短（登录页通常很空）+ 出现登录墙文案。
+ * 只看文案会误伤长文章（论文里讨论 “sign in to continue” 是常事）。
+ *
+ * @param text - 清洗后的正文。
+ * @returns `true` 表示这更像是登录/订阅提示页。
+ * @example
+ * looksLikeLoginWall('Please sign in to continue reading this article.') // true
+ */
+function looksLikeLoginWall(text: string): boolean {
+  return text.length <= LOGIN_WALL_MAX_CHARS && LOGIN_WALL_MARKERS.test(text)
 }
 
 /**
@@ -211,6 +308,7 @@ function metadataSource(entry: ReferenceEntry): SourceDoc {
  * @param references - 参考列表。
  * @param config - 解析后的配置，读取 `maxFetchPerTurn` 与抓取超时/截断参数。
  * @param fetchImpl - 可注入的抓取实现（selftest 用它替换网络）。
+ * @param policy - 本轮的来源范围；传下去后范围外的引用会以 `blocked` 出现在来源里。
  * @returns 与入参等长、同序的 `ClaimUnit[]`；`sources` 已按引用逐个解析并去重。
  * @example
  * const units = await resolveUnits(buildUnits(draft, extract(draft)), extract(draft).references, config)
@@ -220,7 +318,8 @@ export async function resolveUnits(
   units: readonly RawUnit[],
   references: readonly ReferenceEntry[],
   config: ResolvedConfig,
-  fetchImpl: (url: string, config: ResolvedConfig, origin: SourceOrigin) => Promise<SourceDoc> = fetchSource,
+  fetchImpl: SourceFetcher = fetchSource,
+  policy: SourcePolicy = { domains: [] },
 ): Promise<ClaimUnit[]> {
   const byMarker = new Map(references.map((entry) => [entry.marker, entry]))
   const cache = new Map<string, Promise<SourceDoc>>()
@@ -244,7 +343,7 @@ export async function resolveUnits(
       return Promise.resolve(doc)
     }
     budget.remaining -= 1
-    const promise = fetchImpl(url, config, origin)
+    const promise = fetchImpl(url, config, origin, policy)
     cache.set(url, promise)
     return promise
   }

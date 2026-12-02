@@ -1,6 +1,6 @@
 {
   "name": "dsh-citeloop",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "CiteLoop：在模型输出到达用户前做引用-来源一致性验证，并按结构化失败信号驱动针对性重写。",

@@ -8,12 +8,14 @@
  * 运行：`node ../deepseek-harness/node_modules/tsx/dist/cli.mjs scripts/selftest.ts`
  */
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { DEFAULT_CONFIG, resolveConfig } from '../src/config.ts'
 import { decide } from '../src/decide.ts'
 import type { AttemptMemory } from '../src/decide.ts'
 import { buildUnits, extract } from '../src/extract.ts'
 import { verifyText } from '../src/pipeline.ts'
 import type { FetchImpl } from '../src/pipeline.ts'
+import { isHostAllowed, normalizeHost, parseSourceDirectives } from '../src/policy.ts'
 import { EvidenceRegistry, evidenceFromTool } from '../src/sources.ts'
 import { TurnState } from '../src/state.ts'
 import { extractNumberTokens, splitSentences, tokenize } from '../src/text.ts'
@@ -247,35 +249,51 @@ const OFFLINE_DRAFT = [
 ].join('\n')
 
 /**
- * 造一个最小的假命令注册表，并注册 CiteLoop 的两条命令。
+ * 造一个最小的假命令注册表，并注册 CiteLoop 的三条命令。
  *
  * 只关心 definition 的形状与 handler 的行为，所以不需要真的 CommandRuntime。
+ * 会话级来源范围由真实的 `TurnState` 承载，这样 `/citeloop-source` 的写入
+ * 与 `/citeloop` 的读取走的是同一条链路。
  */
 async function registerCommands(): Promise<{
   registered: { name: string; description: string; input: { hint: string }; handler: (i: unknown) => Promise<unknown> }[]
   invoke: (rawInput: string, messages?: unknown[]) => unknown
+  turns: TurnState
 }> {
   const { registerCiteLoopCommand } = await import('../src/command.ts')
   const registered: { name: string; description: string; input: { hint: string }; handler: (i: unknown) => Promise<unknown> }[] = []
   const runtime = { register: (definition: (typeof registered)[number]) => { registered.push(definition); return () => {} } }
-  registerCiteLoopCommand(runtime as never, config)
-  const invoke = (rawInput: string, messages: unknown[] = []): unknown => ({
-    commandId: 'test',
-    agent: { session: { deriveMessages: () => messages } },
-    rawInput,
-    attachments: [],
-    signal: new AbortController().signal,
-  })
-  return { registered, invoke }
+  const turns = new TurnState()
+  registerCiteLoopCommand(runtime as never, config, turns)
+  // 同一个 `session` 对象要贯穿所有调用：`/citeloop-source` 的效果按会话键存放，
+  // 每次调用都换一个新对象的话，写入与读取就对不上了。
+  let history: unknown[] = []
+  const session = { deriveMessages: (): unknown[] => history }
+  const invoke = (rawInput: string, messages: unknown[] = []): unknown => {
+    history = messages
+    return {
+      commandId: 'test',
+      agent: { session },
+      rawInput,
+      attachments: [],
+      signal: new AbortController().signal,
+    }
+  }
+  return { registered, invoke, turns }
 }
 
-await test('/citeloop 与 /citeloop-report 均已注册', async () => {
-  const { COMMAND_NAME, REPORT_COMMAND_NAME } = await import('../src/command.ts')
+await test('/citeloop、/citeloop-report 与 /citeloop-source 均已注册', async () => {
+  const { COMMAND_NAME, REPORT_COMMAND_NAME, SOURCE_COMMAND_NAME } = await import('../src/command.ts')
   const { registered } = await registerCommands()
-  assert.equal(registered.length, 2)
-  assert.deepEqual(registered.map((definition) => definition.name), [COMMAND_NAME, REPORT_COMMAND_NAME])
+  assert.equal(registered.length, 3)
+  assert.deepEqual(
+    registered.map((definition) => definition.name),
+    [COMMAND_NAME, REPORT_COMMAND_NAME, SOURCE_COMMAND_NAME],
+  )
+  assert.ok(registered[0]!.input.hint.includes('last'), '校验命令的提示语里要告诉用户可以校验上一条回答')
+  assert.ok(registered[1]!.input.hint.includes('last'), '报告命令同样支持校验上一条回答')
+  assert.ok(registered[2]!.input.hint.includes('clear'), '来源命令的提示语里要说明可以清除')
   for (const definition of registered) {
-    assert.ok(definition.input.hint.includes('last'), '提示语里要告诉用户可以校验上一条回答')
     assert.ok(definition.description.length > 0)
   }
 })
@@ -337,7 +355,129 @@ await test('renderMarkdownReport 可附上草稿，且时间可注入', async ()
   assert.ok(custom.includes('0.50'), '自定义阈值应当写进报告')
 })
 
+// ---- 来源范围（@站点 / /citeloop-source）与登录凭据 ------------------------------
+
+await test('parseSourceDirectives 只认域名，不误判文件路径', () => {
+  const text = [
+    '只允许 @nature.com 与 @"arxiv.org" 的内容。',
+    '也支持 @https://www.sciencedirect.com/article/123 这种写法。',
+    '顺带一提 @src/index.ts 不是域名。',
+    '重复的 @NATURE.com 应当被归一化并去重。',
+  ].join('\n')
+  const hosts = parseSourceDirectives(text)
+  assert.deepEqual(hosts, ['nature.com', 'arxiv.org', 'sciencedirect.com'])
+})
+
+await test('isHostAllowed 允许子域，但拦住同名后缀', () => {
+  const policy = { domains: ['nature.com'] }
+  assert.equal(isHostAllowed('nature.com', policy), true)
+  assert.equal(isHostAllowed('www.nature.com', policy), true)
+  assert.equal(isHostAllowed('notnature.com', policy), false)
+  assert.equal(isHostAllowed('nature.com.evil.io', policy), false)
+  // 空范围 = 不限制。
+  assert.equal(isHostAllowed('example.com', { domains: [] }), true)
+})
+
+await test('normalizeHost 处理协议、端口与路径', () => {
+  assert.equal(normalizeHost('https://www.Nature.com:443/article/1'), 'nature.com')
+  assert.equal(normalizeHost('arxiv.org'), 'arxiv.org')
+  assert.equal(normalizeHost('src/index.ts'), undefined)
+})
+
+await test('范围外的地址不抓取，直接判 blocked', async () => {
+  const { fetchSource } = await import('../src/sources.ts')
+  // 不给网络机会：一旦真的去抓，这个用例会因为超时而失败。
+  const doc = await fetchSource('https://example.com/a', config, 'inline-url', { domains: ['nature.com'] })
+  assert.equal(doc.status, 'blocked')
+  assert.ok(doc.error?.includes('nature.com'), '错误信息里要说明允许的范围')
+})
+
+await test('限定来源时，没有 URL 的参考条目也判 source-blocked', async () => {
+  const { report } = await verifyText(OFFLINE_DRAFT, config, undefined, undefined, { domains: ['nature.com'] })
+  const { report: free } = await verifyText(OFFLINE_DRAFT, config)
+  // 对照：不限定来源时这份草稿是通过的。
+  assert.equal(free.allSupported, true)
+  assert.equal(report.allSupported, false)
+  const kinds = report.units.flatMap((verdict) => verdict.failures.map((failure) => failure.kind))
+  assert.ok(kinds.includes('source-blocked'), `应当出现 source-blocked，实际为 ${kinds.join(',')}`)
+})
+
+await test('/citeloop-source 设定、查看与清除会话级来源范围', async () => {
+  const { registered, invoke, turns } = await registerCommands()
+  const sourceCommand = registered[2]!
+  const checkCommand = registered[0]!
+
+  const set = await sourceCommand.handler(invoke('nature.com, arxiv.org')) as { kind: string; text: string }
+  assert.equal(set.kind, 'success')
+  assert.ok(set.text.includes('nature.com'), '结果要回显生效的范围')
+  assert.deepEqual(turns.policyOf((invoke('') as { agent: { session: object } }).agent.session), ['nature.com', 'arxiv.org'])
+
+  const show = await sourceCommand.handler(invoke('show')) as { kind: string; text: string }
+  assert.ok(show.text.includes('nature.com'))
+
+  const invalid = await sourceCommand.handler(invoke('src/index.ts')) as { kind: string; text: string }
+  assert.equal(invalid.kind, 'error')
+  assert.ok(invalid.text.includes('src/index.ts'), '要指出哪一项不合法')
+
+  // 设定之后，校验命令按该范围跑：没有 URL 的参考条目会被判 source-blocked。
+  const checked = await checkCommand.handler(invoke(OFFLINE_DRAFT)) as { kind: string; text: string }
+  assert.equal(checked.kind, 'success')
+  assert.ok(checked.text.includes('不在允许范围内'), '结果里应当提到来源范围')
+
+  const cleared = await sourceCommand.handler(invoke('clear')) as { kind: string; text: string }
+  assert.equal(cleared.kind, 'success')
+  assert.deepEqual(turns.policyOf((invoke('') as { agent: { session: object } }).agent.session), [])
+})
+
+await test('报告的「基本信息」里写出来源范围', async () => {
+  const { renderMarkdownReport } = await import('../src/report.ts')
+  const { report } = await verifyText(OFFLINE_DRAFT, config, undefined, undefined, { domains: ['nature.com'] })
+  const text = renderMarkdownReport(report, { now: new Date(2026, 11, 2, 19, 30, 0) })
+  assert.ok(text.includes('| 来源范围 |'), '基本信息表里要有来源范围一行')
+  assert.ok(text.includes('nature.com'), '来源范围要写出具体域名')
+  assert.ok(text.includes('需要登录或权限') || text.includes('不在允许范围内'),
+    '判定规则里要解释新的失败类型')
+})
+
+await test('凭据只从环境变量与凭据文件读取，且不会把机密写进描述', async () => {
+  const { credentialFor, describeCredential, resetCredentialCache } = await import('../src/auth.ts')
+  const previousCookie = process.env.CITELOOP_COOKIE_NATURE_COM
+  const previousAuth = process.env.CITELOOP_AUTH_NATURE_COM
+  try {
+    process.env.CITELOOP_COOKIE_NATURE_COM = 'session=secret-value'
+    resetCredentialCache()
+    const cookie = credentialFor('www.nature.com')
+    assert.equal(cookie?.headers.cookie, 'session=secret-value')
+    const described = describeCredential('www.nature.com', cookie)
+    assert.ok(described !== undefined)
+    assert.ok(!described.includes('secret-value'), '描述里不能出现凭据内容')
+
+    process.env.CITELOOP_AUTH_NATURE_COM = 'Bearer token-value'
+    resetCredentialCache()
+    const auth = credentialFor('nature.com')
+    assert.equal(auth?.headers.authorization, 'Bearer token-value')
+    assert.ok(!(describeCredential('nature.com', auth) ?? '').includes('token-value'))
+  } finally {
+    // 环境变量是全局状态，用例结束必须还原，否则会影响别的用例与真实运行。
+    if (previousCookie === undefined) delete process.env.CITELOOP_COOKIE_NATURE_COM
+    else process.env.CITELOOP_COOKIE_NATURE_COM = previousCookie
+    if (previousAuth === undefined) delete process.env.CITELOOP_AUTH_NATURE_COM
+    else process.env.CITELOOP_AUTH_NATURE_COM = previousAuth
+    resetCredentialCache()
+  }
+})
+
 // ---- 插件装配面 ----------------------------------------------------------------
+
+await test('版本号符合严格 SemVer，且与 package.json 一致', async () => {
+  const { STRICT_SEMVER, VERSION } = await import('../src/version.ts')
+  assert.match(VERSION, STRICT_SEMVER, `版本号 ${VERSION} 不是合法 SemVer`)
+  assert.ok(!VERSION.startsWith('v'), '版本号不带 v 前缀')
+  const manifest = JSON.parse(
+    readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+  ) as { version: string }
+  assert.equal(VERSION, manifest.version, 'src/version.ts 与 package.json 的版本必须同步')
+})
 
 await test('插件导出 name / inject / apply', async () => {
   const plugin = await import('../src/index.ts')
@@ -345,6 +485,7 @@ await test('插件导出 name / inject / apply', async () => {
   assert.ok(plugin.inject.includes('tools'))
   assert.equal(typeof plugin.apply, 'function')
   assert.equal(typeof plugin.Config, 'function')
+  assert.equal(typeof plugin.VERSION, 'string')
 })
 
 // ---- 汇总 ----------------------------------------------------------------------

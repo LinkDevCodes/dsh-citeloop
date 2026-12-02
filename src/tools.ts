@@ -80,7 +80,9 @@ export function registerCiteLoopTools(ctx: Context, config: ResolvedConfig): voi
     async execute(args: { text: string }) {
       const started = Date.now()
       logDebug(`citeloop_check 被调用（草稿 ${String(args.text.length)} 字）`)
-      const result = await verifyText(args.text, config, undefined, logStage)
+      const result = await verifyText(args.text, config, undefined, logStage, {
+        domains: config.allowedSources,
+      })
       logVerdicts(result.report)
       const output: CheckOutput = {
         summary: summarizeReport(result.report),

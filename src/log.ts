@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 控制台可观测层：把 CiteLoop 每一步的判定结果实时打到终端。
  *
  * 四层流水线位置：贯穿 L1（触发）→ L2（解析/取证）→ L3（验证）→ L4（决策）的旁路，
@@ -13,7 +13,8 @@
  * - 老 conhost 需要先开启 VT（`dshRunner.py` 启动时会调用 `enableAnsi()`）；
  * - 重定向到文件时设 `NO_COLOR=1` 或 `CITELOOP_COLOR=0` 即可去掉转义字符。
  */
-import type { VerificationReport } from './types.ts'
+import type { SourcePolicy, VerificationReport } from './types.ts'
+import { describePolicy } from './policy.ts'
 
 /** ANSI 复位。 */
 const RESET = '\u001B[0m'
@@ -180,6 +181,25 @@ export function logTurn(turn: number, chars: number): void {
 }
 
 /**
+ * L1：本轮生效的来源范围（用户用 `@站点` 或 `/citeloop-source` 指定时）。
+ *
+ * 只在真的限定站点时输出：不限制来源是常态，每回合打一行“未限定”纯属噪音。
+ * 但这行很重要——用户写了 `@站点` 却没看到任何效果时，先看这一行有没有解析出来。
+ *
+ * @param policy - 本轮生效的来源范围（`domains` 为空表示不限制）。
+ * @returns 无返回值；未限定来源时什么都不输出。
+ * @example
+ * logPolicy({ domains: ['nature.com'] })
+ * // [citeloop]    来源范围 · 仅允许：nature.com
+ * logPolicy({ domains: [] }) // 无输出
+ */
+export function logPolicy(policy: SourcePolicy): void {
+  if (!verbose) return
+  if (policy.domains.length === 0) return
+  emit(`${TAG}    ${paint('来源范围', 35)} · ${paint(describePolicy(policy), 35)}`)
+}
+
+/**
  * L2：解析或取证的中间统计（由 `pipeline.ts` 的 stage 回调驱动）。
  *
  * 三个阶段的字段不同，所以按 `stage` 分支取值并给默认值：
@@ -201,9 +221,15 @@ export function logStage(event: { readonly stage: string; readonly ms: number; r
     return
   }
   if (event.stage === 'sources') {
-    const { available = 0, unreachable = 0 } = event.detail
-    const tone = unreachable > 0 ? 33 : 32
-    emit(`${TAG}    ${paint('L2 取证', LAYER_COLOR.L2 ?? 96)} · 可读来源 ${paint(String(available), tone)} 个 · 不可达 ${paint(String(unreachable), unreachable > 0 ? 33 : 90)} 个 ${cost}`)
+    const { available = 0, unreachable = 0, forbidden = 0, blocked = 0 } = event.detail
+    const tone = available > 0 ? 32 : 33
+    // 「需登录」与「不在范围」是本功能最需要被看见的两类：它们的处理动作不是“改句子”，
+    // 而是“补访问方式”或“换回允许的站点”，所以单独列出来。
+    const extras = [
+      forbidden > 0 ? `需登录/权限 ${paint(String(forbidden), 33)} 个` : '',
+      blocked > 0 ? `不在范围 ${paint(String(blocked), 35)} 个` : '',
+    ].filter((part) => part.length > 0)
+    emit(`${TAG}    ${paint('L2 取证', LAYER_COLOR.L2 ?? 96)} · 可读来源 ${paint(String(available), tone)} 个 · 不可达 ${paint(String(unreachable), unreachable > 0 ? 33 : 90)} 个${extras.length > 0 ? ` · ${extras.join(' · ')}` : ''} ${cost}`)
     return
   }
   const { supported = 0, partial = 0, unsupported = 0, unreachable = 0, skipped = 0 } = event.detail

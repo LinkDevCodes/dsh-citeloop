@@ -37,8 +37,29 @@ export type SourceOrigin = 'reference' | 'inline-url' | 'doi' | 'arxiv' | 'retri
 /**
  * 来源可用性。注意：**“取不到”本身就是一个可报告的失败信号**，
  * 而不是“无法验证所以跳过”——这是本插件与多数“引用检查器”的关键区别之一。
+ *
+ * - `available`  正文拿到了
+ * - `unreachable` 网络/HTTP 失败（DNS、超时、404）
+ * - `empty`      能连上，但正文为空（纯 JS 渲染、反爬占位页）
+ * - `forbidden`  需要登录或权限不足（401/403、登录墙、订阅墙）
+ * - `blocked`    被本轮的来源范围策略拦下（用户用 `@站点` 限定了只用某个站点）
  */
-export type SourceStatus = 'available' | 'unreachable' | 'empty'
+export type SourceStatus = 'available' | 'unreachable' | 'empty' | 'forbidden' | 'blocked'
+
+/**
+ * 本轮的来源范围策略。
+ *
+ * - `domains` 为空 → 不限制，任何来源都可以用；
+ * - `domains` 非空 → 只允许这些站点（含其子域）的内容，
+ *   且草稿必须至少引用到其中一个站点（“一定要用这个网站”）。
+ *
+ * 来源：用户在输入框里写 `@example.com`（`@` + 站点域名），
+ * 或用 `/citeloop-source example.com` 长期设定；两者都由 L1 触发层收集。
+ */
+export interface SourcePolicy {
+  /** 允许的站点域名（已小写、去 `www.`、去重）。空数组表示不限制。 */
+  readonly domains: readonly string[]
+}
 
 /** 一份可用于比对陈述的来源。 */
 export interface SourceDoc {
@@ -100,6 +121,10 @@ export type FailKind =
   | 'keyword-overlap-low'
   /** 引用错配：来源主题与陈述完全不同，或来源中根本没有被引用的作者 */
   | 'citation-mismatch'
+  /** 来源需要登录或权限不足：拿到了 401/403，或页面是登录墙/订阅墙 */
+  | 'source-forbidden'
+  /** 来源不在本轮的允许范围内：用户用 `@站点` 限定了只用某些站点 */
+  | 'source-blocked'
 
 /** 失败严重程度：critical 直接判定“无支撑”，major 判定“部分支撑”，minor 只用于提示。 */
 export type Severity = 'critical' | 'major' | 'minor'
@@ -203,6 +228,8 @@ export interface VerificationReport {
   readonly citationDensity: number
   /** 是否全部单元都 supported（便于决策层快速短路）。 */
   readonly allSupported: boolean
+  /** 本轮生效的来源范围策略（`domains` 为空表示不限制）。 */
+  readonly policy: SourcePolicy
 }
 
 /** 熔断原因。区分“生成不忠实”和“检索不足”是本方案的核心增量。 */
@@ -217,6 +244,8 @@ export type AbortCause =
   | 'attempts-exhausted'
   /** 引用密度骤降：用删引用替代修复 */
   | 'citation-collapse'
+  /** 用户限定了来源站点，但草稿没有引用到任何允许的站点（或这些站点抓不到正文） */
+  | 'source-policy-unmet'
 
 /**
  * L4 的四种动作（放行 / 标记 / 重写 / 熔断）。

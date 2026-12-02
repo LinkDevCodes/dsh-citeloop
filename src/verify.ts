@@ -18,6 +18,7 @@
 import type {
   ClaimUnit,
   Failure,
+  SourcePolicy,
   UnitStatus,
   UnitVerdict,
   VerificationReport,
@@ -58,6 +59,7 @@ function isBlocking(failure: Failure): boolean {
  * @param unit - 已解析出来源的单元；`unit.sources` 为空时会直接判 `unsupported`。
  * @param config - 阈值与严格度配置（`minUnitTokens` 默认 4、`coverageThreshold` 默认 0.35、
  *   `requireCitations` 默认 false、`strictNumbers` 默认 false）。
+ * @param policy - 本轮的来源范围；为空表示不限制。用于判断“引用是否落在允许的站点内”。
  * @returns 单元结论：`status` 为 supported / partial / unsupported / unreachable / skipped，
  *   `coverage` 为所有可读来源里的最高覆盖率（0~1，跳过时为 1），`evidence` 为可读来源列表。
  * @example
@@ -81,7 +83,12 @@ function isBlocking(failure: Failure): boolean {
  * console.log(verdict.status) // 预期：'supported'
  * console.log(verdict.coverage) // 预期：1（来源覆盖了全部关键词）
  */
-export function verifyUnit(unit: ClaimUnit, config: ResolvedConfig): UnitVerdict {
+export function verifyUnit(
+  unit: ClaimUnit,
+  config: ResolvedConfig,
+  policy: SourcePolicy = { domains: [] },
+): UnitVerdict {
+  const activePolicy = policy
   const claimTokens = tokenize(unit.prose)
   // 词元太少的陈述没有可验证内容（“如上所述。”），跳过而不是判失败。
   if (claimTokens.length < config.minUnitTokens) {
@@ -108,6 +115,32 @@ export function verifyUnit(unit: ClaimUnit, config: ResolvedConfig): UnitVerdict
         kind: 'source-empty',
         severity: 'major',
         detail: `来源 ${source.label} 抓到了页面但没有正文`,
+      })
+    } else if (source.status === 'forbidden') {
+      // 需要登录/权限：这不是“内容不支撑”，而是“还没拿到内容”，
+      // 报告要明确写出这一点，用户才知道该去配凭据而不是改句子。
+      failures.push({
+        kind: 'source-forbidden',
+        severity: 'critical',
+        detail: `来源 ${source.label} 需要登录或权限不足${source.error === undefined ? '' : `（${source.error}）`}`,
+      })
+    } else if (source.status === 'blocked') {
+      failures.push({
+        kind: 'source-blocked',
+        severity: 'critical',
+        detail: `来源 ${source.label} 不在本轮允许的来源范围内${source.error === undefined ? '' : `（${source.error}）`}`,
+      })
+    }
+  }
+  // 策略生效时，没有 URL 的参考条目无法证明“属于允许站点”，同样判失败：
+  // 否则只要把引用写成纯文本条目，就能绕过来源范围限制。
+  if (activePolicy.domains.length > 0) {
+    for (const source of unit.sources) {
+      if (source.url !== undefined) continue
+      failures.push({
+        kind: 'source-blocked',
+        severity: 'major',
+        detail: `来源 ${source.label} 没有可核对的地址，无法确认是否属于允许的站点`,
       })
     }
   }
@@ -185,6 +218,7 @@ function dedupeFailures(failures: readonly Failure[]): Failure[] {
  * @param citations - 草稿中引用标记总数（含未解析出来源的）。
  * @param resolvedCitations - 至少解析出一份来源的引用数；≤ `citations`。
  * @param config - 阈值与严格度配置，会逐单元传给 `verifyUnit`。
+ * @param policy - 本轮的来源范围；会原样写进报告，供 L4 与报告渲染使用。
  * @returns 整篇报告：逐单元结论 + 冻结的统计量 + 引用密度 + 是否全部通过（`allSupported`）。
  * @example
  * import { DEFAULT_CONFIG } from './config.ts'
@@ -200,8 +234,9 @@ export function verifyDraft(
   citations: number,
   resolvedCitations: number,
   config: ResolvedConfig,
+  policy: SourcePolicy = { domains: [] },
 ): VerificationReport {
-  const verdicts = units.map((unit) => verifyUnit(unit, config))
+  const verdicts = units.map((unit) => verifyUnit(unit, config, policy))
   const byKind: Record<string, number> = {}
   const stats = {
     sentences: verdicts.length,
@@ -231,7 +266,7 @@ export function verifyDraft(
     (verdict) => verdict.status === 'supported' || verdict.status === 'skipped',
   )
   const frozenStats: VerificationStats = Object.freeze(stats)
-  return { draft, units: verdicts, stats: frozenStats, citationDensity, allSupported }
+  return { draft, units: verdicts, stats: frozenStats, citationDensity, allSupported, policy }
 }
 
 /**
