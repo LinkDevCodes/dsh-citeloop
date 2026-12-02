@@ -301,11 +301,13 @@ await test('/citeloop-report 输出 Markdown 报告', async () => {
   const result = await reportCommand.handler(invoke(OFFLINE_DRAFT)) as { kind: string; text: string }
   assert.equal(result.kind, 'success')
   assert.ok(result.text.startsWith('# CiteLoop 引用校验报告'), `报告抬头不对：${result.text.slice(0, 60)}`)
-  for (const section of ['## 结论', '## 统计', '## 单元明细', '## 来源清单']) {
+  for (const section of ['## 一、报告概要', '## 二、基本信息', '## 三、统计指标', '## 四、逐条陈述校验结果', '## 六、来源清单', '## 七、判定规则与术语']) {
     assert.ok(result.text.includes(section), `报告缺少小节 ${section}`)
   }
   assert.ok(result.text.includes('u1'), '单元明细里应当出现单元编号')
   assert.ok(!result.text.includes('## 附：被校验的草稿'), '默认不附草稿原文')
+  // 报告是正式文档：不允许出现任何表情符号（含 ✅ ❌ 🔌 ⚠️ 这类徽标）。
+  assert.ok(!/\p{Extended_Pictographic}/u.test(result.text), '报告里不应出现表情符号')
 
   // 没有历史、也没有给文本 → 可读错误，且提示里点名的是报告命令。
   const empty = await reportCommand.handler(invoke('')) as { kind: string; text: string }
@@ -326,9 +328,13 @@ await test('renderMarkdownReport 可附上草稿，且时间可注入', async ()
   assert.ok(withDraft.includes('## 附：被校验的草稿'))
   assert.ok(withDraft.includes(GOOD_DRAFT.split('\n')[0]!), '附录里应当有草稿正文')
   assert.ok(withDraft.includes('2026-11-26 16:30:00'), '生成时间应当来自入参')
+  assert.ok(!/\p{Extended_Pictographic}/u.test(withDraft), '附草稿的报告里也不应有表情符号')
 
   const withoutDraft = renderMarkdownReport(report, { now: new Date(2026, 10, 26, 16, 30, 0) })
   assert.ok(!withoutDraft.includes('## 附：被校验的草稿'))
+  // 阈值透传：报告里出现的判定阈值应当来自入参，而不是写死的默认值。
+  const custom = renderMarkdownReport(report, { coverageThreshold: 0.5, now: new Date(2026, 10, 26, 16, 30, 0) })
+  assert.ok(custom.includes('0.50'), '自定义阈值应当写进报告')
 })
 
 // ---- 插件装配面 ----------------------------------------------------------------

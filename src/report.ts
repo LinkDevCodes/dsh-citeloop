@@ -1,18 +1,24 @@
 /**
- * Markdown 报告渲染器：把 L3 的 `VerificationReport` 排成一份可直接粘贴、存档的报告。
+ * Markdown 报告渲染器：把 L3 的 `VerificationReport` 排成一份正式、可存档的校验报告。
  *
  * 四层流水线位置：L4（决策层）的输出侧附属模块。它不改判定、不抓取来源，
  * 只负责“把已经算出来的结论写成可读文档”，因此纯函数、可离线测试。
  *
  * 与 `pipeline.ts` 的 `formatReport()` 的分工：
  * - `formatReport()` 是**屏幕摘要**：单行统计 + 最多 8 个失败单元，给工具输出与终端看；
- * - `renderMarkdownReport()` 是**文档**：结论、统计表、逐单元表格、失败明细、来源清单齐全，
- *   适合贴进 issue、PR、周报，或作为一次评审的证据附件。
+ * - `renderMarkdownReport()` 是**正式报告**：概要、基本信息、指标、逐条结论、问题明细、
+ *   来源清单、判定规则齐全，适合贴进 issue、PR、评审记录或归档。
+ *
+ * 写作约定（对报告文字的要求）：
+ * - 不使用任何表情符号或装饰性图标，结论一律用中文短语表达；
+ * - 先给结论、再给细节：读者读完第一节就知道“过没过、要改什么”；
+ * - 每个指标都解释含义，读者不需要理解内部实现也能看懂；
+ * - 每条失败都给出「问题说明 + 修改建议」，而不只是抛一个内部枚举名。
  *
  * 报告里的每个数字都来自报告对象本身（不重新采样、不重新抓取），
  * 所以同一份 `VerificationReport` 无论渲染多少次，内容都一致。
  */
-import type { SourceDoc, UnitStatus, UnitVerdict, VerificationReport } from './types.ts'
+import type { FailKind, SourceDoc, UnitStatus, UnitVerdict, VerificationReport } from './types.ts'
 import { describeFailure } from './feedback.ts'
 import { truncate } from './text.ts'
 
@@ -30,9 +36,9 @@ const DEFAULT_DRAFT_CHARS = 4000
 export interface MarkdownReportOptions {
   /** 报告标题，默认 `CiteLoop 引用校验报告`。 */
   readonly title?: string
-  /** 运行模式（`off` / `mark` / `rewrite`），只影响报告抬头的展示文案。 */
+  /** 运行模式（`off` / `mark` / `rewrite`），只影响报告里的模式说明。 */
   readonly mode?: string
-  /** 关键词覆盖率阈值（0~1），写进抬头与失败说明，便于读者判断宽松程度。 */
+  /** 关键词覆盖率阈值（0~1），写进基本信息与判定规则，便于读者判断宽松程度。 */
   readonly coverageThreshold?: number
   /** 是否在末尾附上被校验的草稿原文（默认 `false`，因为草稿可能很长）。 */
   readonly includeDraft?: boolean
@@ -42,40 +48,60 @@ export interface MarkdownReportOptions {
   readonly now?: Date
 }
 
-/**
- * 单元结论 → 一个图标，用于表格与标题。
- *
- * 图标只做视觉分级，含义由紧随其后的中文标签保证（图标在纯文本环境里不总是可见）。
- *
- * @param status - 单元结论。
- * @returns 一个 emoji 图标，例如 `unsupported` → `❌`。
- * @example
- * statusBadge('supported') // '✅'
- */
-function statusBadge(status: UnitStatus): string {
-  switch (status) {
-    case 'supported':
-      return '✅'
-    case 'partial':
-      return '⚠️'
-    case 'unsupported':
-      return '❌'
-    case 'unreachable':
-      return '🔌'
-    case 'skipped':
-      return '➖'
-  }
+/** 每个失败类型对应的「问题说明」与「修改建议」。 */
+interface FailureGuide {
+  /** 通俗解释这条失败是什么意思（不出现内部枚举名）。 */
+  readonly meaning: string
+  /** 面向写作者的修改动作。 */
+  readonly fix: string
 }
 
 /**
- * 单元结论 → 中文标签（与 `statusBadge()` 一一对应）。
+ * 失败类型 → 通俗解释与修改建议。
+ *
+ * 单独放在报告层而不是 `feedback.ts`：反馈包是给模型读的指令，
+ * 报告是给人读的说明，两者语气与信息量都不同。
+ */
+const FAILURE_GUIDE: Readonly<Record<FailKind, FailureGuide>> = {
+  'no-source': {
+    meaning: '这句话给出了结论，但没有标注任何引用来源，因此无法核对。',
+    fix: '为这句话补充引用来源；若找不到来源，删去没有依据的结论。',
+  },
+  'source-unreachable': {
+    meaning: '引用的来源当前无法访问（网络失败、404 或超时），内容无法核对。',
+    fix: '更换为可访问的来源，或稍后重试；内网来源请确认当前网络环境。',
+  },
+  'source-empty': {
+    meaning: '来源可以打开，但正文为空或无法提取文字（例如纯脚本渲染的页面）。',
+    fix: '改用可以直接读取全文的来源，或手工补充该来源的关键段落。',
+  },
+  'numeric-missing': {
+    meaning: '草稿中的数字在引用的来源正文里找不到，可能是记错，也可能是来源并没有给出这个数据。',
+    fix: '核对来源中的数值并改写这句话；若来源确实没有该数字，删除或更换来源。',
+  },
+  'entity-missing': {
+    meaning: '草稿中的专有名词（英文缩写、驼峰格式名称、引号内的名称）在来源里找不到。',
+    fix: '确认名称拼写与来源一致；来源没有该名称时，删去或另找能支撑它的来源。',
+  },
+  'keyword-overlap-low': {
+    meaning: '这句话与引用的来源正文共有的关键词太少，二者讨论的可能不是同一件事。',
+    fix: '把引用换成真正讨论该句主题的来源，或改写这句话使其贴合来源内容。',
+  },
+  'citation-mismatch': {
+    meaning: '作者-年份形式的引用与来源对不上，来源中没有出现该作者。',
+    fix: '核对作者与年份；引用错位时改指正确的来源。',
+  },
+}
+
+/**
+ * 单元结论 → 中文标签（正式用词，不含图标）。
  *
  * @param status - 单元结论。
  * @returns 中文短语，例如 `partial` → `部分支撑`。
  * @example
- * statusLabel('unreachable') // '来源不可达'
+ * unitStatusLabel('unreachable') // '来源不可达'
  */
-function statusLabel(status: UnitStatus): string {
+function unitStatusLabel(status: UnitStatus): string {
   switch (status) {
     case 'supported':
       return '有支撑'
@@ -86,26 +112,131 @@ function statusLabel(status: UnitStatus): string {
     case 'unreachable':
       return '来源不可达'
     case 'skipped':
-      return '跳过'
+      return '已跳过'
   }
 }
 
 /**
- * 来源状态 → 一个图标。
+ * 单元结论 → 一句话解释（供「逐条结果」表与明细段落使用）。
  *
- * @param status - 来源可用性（`SourceDoc.status`）。
- * @returns `✅`（可读）/ `🔌`（抓不到）/ `⚪`（抓到但没正文）。
+ * @param status - 单元结论。
+ * @returns 面向读者的解释，例如 `skipped` → `内容过短，未参与判定`。
  * @example
- * sourceBadge('empty') // '⚪'
+ * unitStatusDetail('unsupported') // '至少一项检查未通过，且没有可用来源可以支撑'
  */
-function sourceBadge(status: SourceDoc['status']): string {
+function unitStatusDetail(status: UnitStatus): string {
+  switch (status) {
+    case 'supported':
+      return '数字、专名与关键词均能在引用来源中找到'
+    case 'partial':
+      return '来源本身可读，但至少一项检查未通过'
+    case 'unsupported':
+      return '至少一项检查未通过，需要人工修改'
+    case 'unreachable':
+      return '引用的来源全部无法访问，无法核对'
+    case 'skipped':
+      return '内容过短，未参与判定'
+  }
+}
+
+/**
+ * 来源可用性 → 中文标签。
+ *
+ * @param status - `SourceDoc.status`。
+ * @returns `可访问` / `无法访问` / `无有效正文`。
+ * @example
+ * sourceStatusLabel('empty') // '无有效正文'
+ */
+function sourceStatusLabel(status: SourceDoc['status']): string {
   switch (status) {
     case 'available':
-      return '✅'
+      return '可访问'
     case 'unreachable':
-      return '🔌'
+      return '无法访问'
     case 'empty':
-      return '⚪'
+      return '无有效正文'
+  }
+}
+
+/**
+ * 来源获取方式 → 中文说明。
+ *
+ * @param origin - `SourceDoc.origin`。
+ * @returns 中文说明，例如 `reference` → `参考资料列表`。
+ * @example
+ * originLabel('inline-url') // '正文中的链接'
+ */
+function originLabel(origin: SourceDoc['origin']): string {
+  switch (origin) {
+    case 'reference':
+      return '参考资料列表'
+    case 'inline-url':
+      return '正文中的链接'
+    case 'doi':
+      return 'DOI'
+    case 'arxiv':
+      return 'arXiv'
+    case 'retrieval':
+      return '检索工具结果'
+  }
+}
+
+/**
+ * 把来源排成一行标题：`标签（地址）`。
+ *
+ * 参考资料条目的标签往往已经包含地址（`[1] 报告. https://…`），
+ * 这时不再重复追加，否则会出现 `… https://x（https://x）` 这种重复。
+ *
+ * @param doc - 来源文档。
+ * @returns 可读的来源标题。
+ * @example
+ * sourceTitle(doc) // '启动性能报告（https://example.com/perf）'
+ */
+function sourceTitle(doc: SourceDoc): string {
+  const label = doc.label.trim()
+  if (doc.url === undefined || doc.url.length === 0) return label
+  return label.includes(doc.url) ? label : `${label}（${doc.url}）`
+}
+
+/**
+ * 失败严重程度 → 中文标签。
+ *
+ * @param severity - `Failure.severity`。
+ * @returns `严重` / `重要` / `轻微`。
+ * @example
+ * severityLabel('major') // '重要'
+ */
+function severityLabel(severity: string): string {
+  switch (severity) {
+    case 'critical':
+      return '严重'
+    case 'major':
+      return '重要'
+    case 'minor':
+      return '轻微'
+    default:
+      return severity
+  }
+}
+
+/**
+ * 运行模式 → 中文说明（写进基本信息表）。
+ *
+ * @param mode - 运行模式字符串（可能来自配置，也可能是未知值）。
+ * @returns 中文说明；未知模式原样返回。
+ * @example
+ * modeLabel('mark') // '仅标记（不阻断、不重写）'
+ */
+function modeLabel(mode: string): string {
+  switch (mode) {
+    case 'off':
+      return '已关闭，不做判定'
+    case 'mark':
+      return '仅标记，不阻断、不触发重写'
+    case 'rewrite':
+      return '重写闭环，不通过时退回重写'
+    default:
+      return mode
   }
 }
 
@@ -117,8 +248,7 @@ function pad2(value: number): string {
 /**
  * 把时间排成 `YYYY-MM-DD HH:mm:ss`（本地时区）。
  *
- * 不用 `toISOString()`：报告是给人读的，读的人关心自己的本地时间；
- * 需要机器解析的场景另有 JSON 报告（三期）。
+ * 不用 `toISOString()`：报告是给人读的，读的人关心自己的本地时间。
  *
  * @param date - 生成时间。
  * @returns 本地时区的时间串。
@@ -154,7 +284,7 @@ function escapeCell(text: string): string {
  * @param units - 报告的逐单元结论。
  * @returns 去重后的来源列表（可能为空）。
  * @example
- * uniqueSources(report.units).map((doc) => doc.label) // ['[1] docs', '[2] report']
+ * uniqueSources(report.units).map((doc) => doc.label) // ['[1] 文档', '[2] 报告']
  */
 function uniqueSources(units: readonly UnitVerdict[]): readonly SourceDoc[] {
   const seen = new Map<string, SourceDoc>()
@@ -167,217 +297,416 @@ function uniqueSources(units: readonly UnitVerdict[]): readonly SourceDoc[] {
 }
 
 /**
- * 把单元里的引用标记排成 `[1]、[2]` 形式。
+ * 把单元里的引用标记排成一段可读文字。
  *
  * @param verdict - 单元结论。
- * @returns 用顿号连接的引用原文；没有引用时返回 `—`。
+ * @param withSource - 是否在标记后附上来源名称（明细段落里需要）。
+ * @returns 引用标记串；没有引用时返回 `无`。
  * @example
- * citationCell(verdict) // '[1]、[2,3]'
+ * citationText(verdict, true) // '[1]（来源：[1] DSH 插件文档）'
  */
-function citationCell(verdict: UnitVerdict): string {
-  if (verdict.unit.citations.length === 0) return '—'
-  return verdict.unit.citations.map((citation) => `\`${citation.raw}\``).join(' ')
+function citationText(verdict: UnitVerdict, withSource = false): string {
+  const citations = verdict.unit.citations
+  if (citations.length === 0) return '无'
+  return citations
+    .map((citation) => {
+      if (!withSource) return `\`${citation.raw}\``
+      const source = verdict.unit.sources.find((doc) => doc.label.includes(citation.marker)
+        || doc.id.endsWith(citation.marker))
+      return source === undefined
+        ? `\`${citation.raw}\``
+        : `\`${citation.raw}\`（来源：${source.label}）`
+    })
+    .join('、')
 }
 
 /**
- * 把单元失败排成一行中文短语（表格里用）。
+ * 把失败类型排成一行中文短语（表格里用）。
  *
  * @param verdict - 单元结论。
- * @returns 形如 `数字在来源中找不到 · 关键词覆盖率不足`；无失败时返回 `—`。
+ * @returns 形如 `数字在来源中找不到、关键词覆盖率不足`；无失败时返回 `无`。
  * @example
- * failureCell(verdict) // '数字在来源中找不到'
+ * failureSummary(verdict) // '数字在来源中找不到'
  */
-function failureCell(verdict: UnitVerdict): string {
-  if (verdict.failures.length === 0) return '—'
-  return verdict.failures.map((failure) => describeFailure(failure)).join(' · ')
+function failureSummary(verdict: UnitVerdict): string {
+  if (verdict.failures.length === 0) return '无'
+  return verdict.failures.map((failure) => describeFailure(failure)).join('、')
 }
 
 /**
- * 渲染“结论”一段：一句话说清过没过、哪几类问题各几个。
+ * 渲染第一节「报告概要」：一段话交代对象、结论与下一步动作。
+ *
+ * 结论先行：多数读者只读这一段，因此这里必须自己就能解释清楚，
+ * 不依赖后面的表格。措辞避免内部术语（不放 `unit` / `verdict` / 枚举名）。
  *
  * @param report - 验证报告。
- * @returns Markdown 段落（可能出现 `## 结论` 标题）。
+ * @returns Markdown 段落（含 `## 一、报告概要` 标题）。
  * @example
- * renderConclusion(report)
- * // ## 结论
- * // **✘ 未通过**：4 个单元中 1 个无支撑、1 个来源不可达。
+ * renderSummary(report)
+ * // ## 一、报告概要
+ * // 本次共校验 3 条带引用的陈述……
  */
-function renderConclusion(report: VerificationReport): string {
+function renderSummary(report: VerificationReport): string {
   const { stats } = report
-  const lines: string[] = ['## 结论', '']
+  const scope = `本次校验对象为一段 ${String(report.draft.length)} 字的草稿，`
+  const lines: string[] = ['## 一、报告概要', '']
+
   if (stats.units === 0) {
-    lines.push('**➖ 无可校验单元**：草稿中没有检测到带引用的陈述。')
-    return lines.join('\n')
-  }
-  if (report.allSupported) {
-    lines.push(`**✅ 通过**：${String(stats.units)} 个单元全部有来源支撑。`)
-    return lines.join('\n')
-  }
-  const parts: string[] = []
-  if (stats.partial > 0) parts.push(`${String(stats.partial)} 个部分支撑`)
-  if (stats.unsupported > 0) parts.push(`${String(stats.unsupported)} 个无支撑`)
-  if (stats.unreachable > 0) parts.push(`${String(stats.unreachable)} 个来源不可达`)
-  lines.push(`**❌ 未通过**：${String(stats.units)} 个单元中 ${parts.join('、')}。`)
-  // 引用一条都没解析出来时，问题在“找不到来源”而不是“写歪了”，单独点一句避免误判。
-  if (stats.citations > 0 && stats.resolvedCitations === 0) {
+    lines.push(`${scope}其中没有检测到带引用的陈述，因此本次未产生判定。`)
     lines.push('')
-    lines.push('> 所有引用都没有解析出可读来源：更可能是检索不足，而不是生成不忠实。')
+    lines.push('如果希望连“没有标注来源的结论”也一并检查，可以开启配置项 `requireCitations` 后重新校验。')
+    return lines.join('\n')
+  }
+
+  const parts: string[] = []
+  parts.push(`共检测到 ${String(stats.citations)} 条引用`)
+  parts.push(`其中 ${String(stats.resolvedCitations)} 条找到了来源条目`)
+  lines.push(`${scope}${parts.join('，')}；参与判定的陈述共 ${String(stats.units)} 条。`)
+  lines.push('')
+
+  if (report.allSupported) {
+    lines.push(`校验结果为**通过**：${String(stats.units)} 条陈述的引用、数字与专有名词均可在来源中找到，无需修改。`)
+  } else {
+    const detail: string[] = []
+    if (stats.supported > 0) detail.push(`${String(stats.supported)} 条有来源支撑`)
+    if (stats.partial > 0) detail.push(`${String(stats.partial)} 条部分支撑`)
+    if (stats.unsupported > 0) detail.push(`${String(stats.unsupported)} 条缺少支撑`)
+    if (stats.unreachable > 0) detail.push(`${String(stats.unreachable)} 条的来源无法访问`)
+    if (stats.skipped > 0) detail.push(`${String(stats.skipped)} 条因内容过短被跳过`)
+    lines.push(`校验结果为**未通过**：${detail.join('，')}。`)
+    lines.push('')
+    lines.push(`下一步建议：${nextStep(report)}`)
+  }
+
+  lines.push('')
+  lines.push('校验关注四件事：引用的来源能否打开、来源是否支持句中的数字与专有名词、'
+    + '用词是否吻合、引用是否指向了相关材料。')
+
+  if (report.citationDensity < 0.5 && stats.units > 0) {
+    lines.push('')
+    lines.push(`另外，这段草稿的引用密度为每千词 ${report.citationDensity.toFixed(2)} 条，偏低。`
+      + '如果正文仍有较多结论没有标注来源，建议补充引用后再校验。')
   }
   return lines.join('\n')
 }
 
 /**
- * 渲染“统计”表格。
+ * 根据失败分布给出一句“下一步做什么”。
  *
- * 表格而不是列表：读者常拿两份报告对比，对齐的列比散落的句子快得多。
+ * 分三种情况：全部是来源不可访问（问题在取证，不在写作）、
+ * 同时存在内容问题与不可访问来源、只有内容问题。
  *
  * @param report - 验证报告。
- * @returns Markdown 表格（含 `## 统计` 标题）。
+ * @returns 一句可直接执行的中文建议。
  * @example
- * renderStatsTable(report)
- * // | 指标 | 数值 |
- * // | --- | --- |
- * // | 句子 / 单元 | 6 / 4 |
+ * nextStep(report) // '问题集中在来源可访问性：请更换或补齐可访问的来源后重新校验。'
  */
-function renderStatsTable(report: VerificationReport): string {
+function nextStep(report: VerificationReport): string {
   const { stats } = report
-  const kinds = Object.entries(stats.byKind)
-    .map(([kind, count]) => `\`${kind}\` ×${String(count)}`)
-    .join(' · ')
+  const contentProblems = stats.unsupported + stats.partial
+  if (contentProblems === 0 && stats.unreachable > 0) {
+    return '问题集中在来源可访问性：请更换或补齐可访问的来源后重新校验。'
+  }
+  if (contentProblems > 0 && stats.unreachable > 0) {
+    return '请先按第五节逐条修改与来源不符的内容，再补齐或更换无法访问的来源，然后重新校验。'
+  }
+  return '请按第五节「问题明细」逐条修改：先校正与来源不符的数字与专有名词，再补齐缺失的来源。'
+}
+
+/**
+ * 渲染第二节「基本信息」：时间、模式、阈值与规模。
+ *
+ * @param report - 验证报告。
+ * @param options - 渲染选项（读取 `mode` / `coverageThreshold` / `now`）。
+ * @returns Markdown 表格（含 `## 二、基本信息` 标题）。
+ * @example
+ * renderBasics(report, { mode: 'mark', coverageThreshold: 0.35 })
+ * // | 项目 | 内容 |
+ * // | --- | --- |
+ * // | 报告生成时间 | 2026-11-26 16:30:00 |
+ */
+function renderBasics(report: VerificationReport, options: MarkdownReportOptions): string {
+  const now = options.now ?? new Date()
+  const mode = options.mode === undefined ? '未指定' : `${options.mode}（${modeLabel(options.mode)}）`
+  const threshold = options.coverageThreshold === undefined
+    ? '未指定'
+    : options.coverageThreshold.toFixed(2)
   const lines: string[] = [
-    '## 统计',
+    '## 二、基本信息',
     '',
-    '| 指标 | 数值 |',
+    '| 项目 | 内容 |',
     '| --- | --- |',
-    `| 句子 / 单元 | ${String(stats.sentences)} / ${String(stats.units)} |`,
-    `| ✅ 有支撑 | ${String(stats.supported)} |`,
-    `| ⚠️ 部分支撑 | ${String(stats.partial)} |`,
-    `| ❌ 无支撑 | ${String(stats.unsupported)} |`,
-    `| 🔌 来源不可达 | ${String(stats.unreachable)} |`,
-    `| ➖ 跳过 | ${String(stats.skipped)} |`,
-    `| 引用（已解析） | ${String(stats.citations)}（${String(stats.resolvedCitations)}） |`,
-    `| 引用密度 | ${report.citationDensity.toFixed(2)} / 千词 |`,
-    `| 失败类型 | ${kinds.length === 0 ? '—' : kinds} |`,
+    `| 报告生成时间 | ${formatTimestamp(now)} |`,
+    `| 运行模式 | ${escapeCell(mode)} |`,
+    `| 关键词覆盖率阈值 | ${threshold} |`,
+    `| 草稿规模 | ${String(report.draft.length)} 字，${String(report.stats.sentences)} 句 |`,
+    `| 参与判定的陈述 | ${String(report.stats.units)} 条 |`,
+    `| 引用条数 | ${String(report.stats.citations)} 条（其中 ${String(report.stats.resolvedCitations)} 条找到了来源条目） |`,
+    `| 校验方式 | 本地确定性比对（数字、专有名词、关键词覆盖率、引用指向性），不调用外部模型 |`,
   ]
   return lines.join('\n')
 }
 
 /**
- * 渲染“单元明细”表格：每个单元一行，覆盖结论、覆盖率、引用与失败类型。
+ * 渲染第三节「统计指标」：每个数字后面都写出它的含义。
  *
- * 与失败明细的区别：这张表是**全量索引**（含通过的单元），
- * 明细段只展开失败的单元——先看全貌，再看要改的地方。
+ * 表格加“说明”列是有意为之：读者不该为了看懂一个数字去读源码。
  *
  * @param report - 验证报告。
- * @returns Markdown 表格（含 `## 单元明细` 标题）。
+ * @returns Markdown 表格（含 `## 三、统计指标` 标题）。
  * @example
- * renderUnitTable(report)
- * // | 单元 | 结论 | 覆盖率 | 引用 | 失败 |
- * // | --- | --- | --- | --- | --- |
- * // | `u1` | ✅ 有支撑 | 78% | `[1]` | — |
+ * renderMetrics(report)
+ * // | 指标 | 数值 | 说明 |
+ * // | --- | --- | --- |
+ * // | 有支撑 | 1 | 引用、数字与专有名词均核对通过 |
  */
-function renderUnitTable(report: VerificationReport): string {
+function renderMetrics(report: VerificationReport): string {
+  const { stats } = report
+  const kinds = Object.entries(stats.byKind)
+    .map(([kind, count]) => `${describeFailure({ kind: kind as FailKind, severity: 'major', detail: '' })} ×${String(count)}`)
+    .join('；')
   const lines: string[] = [
-    '## 单元明细',
+    '## 三、统计指标',
+    '',
+    '| 指标 | 数值 | 说明 |',
+    '| --- | --- | --- |',
+    `| 句子 | ${String(stats.sentences)} | 按句末标点切分得到的句子数 |`,
+    `| 参与判定的陈述 | ${String(stats.units)} | 带引用、且词元数达到下限的句子数 |`,
+    `| 有支撑 | ${String(stats.supported)} | 引用、数字与专有名词均核对通过 |`,
+    `| 部分支撑 | ${String(stats.partial)} | 存在未通过的检查项，但来源本身可读 |`,
+    `| 缺少支撑 | ${String(stats.unsupported)} | 存在未通过的检查项，需要人工修改 |`,
+    `| 来源不可达 | ${String(stats.unreachable)} | 引用的来源全部无法访问 |`,
+    `| 已跳过 | ${String(stats.skipped)} | 词元数过少，不参与判定 |`,
+    `| 引用条数 | ${String(stats.citations)} | 正文中识别到的引用标记总数 |`,
+    `| 已解析来源的引用 | ${String(stats.resolvedCitations)} | 找到来源条目（可抓取，或来自参考资料列表）的引用数 |`,
+    `| 引用密度 | ${report.citationDensity.toFixed(2)} | 每千词对应的引用条数；草稿较短时该值偏大属正常 |`,
+    `| 失败类型分布 | ${kinds.length === 0 ? '无' : escapeCell(kinds)} | 各检查项未通过的次数 |`,
+  ]
+  return lines.join('\n')
+}
+
+/**
+ * 渲染第四节「逐条陈述校验结果」：全量索引表。
+ *
+ * 表格一屏可览；具体哪句话出了什么问题、怎么改，放在第五节展开。
+ *
+ * @param report - 验证报告。
+ * @returns Markdown 表格（含 `## 四、逐条陈述校验结果` 标题）。
+ * @example
+ * renderUnits(report)
+ * // | 序号 | 结论 | 关键词覆盖率 | 引用 | 主要问题 |
+ * // | --- | --- | --- | --- | --- |
+ * // | 1（u1） | 有支撑 | 100% | `[1]` | 无 |
+ */
+function renderUnits(report: VerificationReport): string {
+  const lines: string[] = [
+    '## 四、逐条陈述校验结果',
     '',
   ]
   if (report.units.length === 0) {
-    lines.push('> 未检测到带引用的陈述，没有可列的单元。')
+    lines.push('没有参与判定的陈述。')
     return lines.join('\n')
   }
-  lines.push('| 单元 | 结论 | 覆盖率 | 引用 | 失败 |')
+  lines.push('| 序号 | 结论 | 关键词覆盖率 | 引用 | 主要问题 |')
   lines.push('| --- | --- | --- | --- | --- |')
-  for (const verdict of report.units) {
-    const coverage = `${(verdict.coverage * 100).toFixed(0)}%`
+  report.units.forEach((verdict, index) => {
+    // 来源不可达 / 已跳过时，覆盖率没有意义（前者没抓到正文，后者没参与判定），用破折号占位。
+    const coverage = verdict.status === 'unreachable' || verdict.status === 'skipped'
+      ? '—'
+      : `${(verdict.coverage * 100).toFixed(0)}%`
     lines.push(
-      `| \`${verdict.unit.id}\` | ${statusBadge(verdict.status)} ${statusLabel(verdict.status)} `
-      + `| ${coverage} | ${citationCell(verdict)} | ${escapeCell(failureCell(verdict))} |`,
+      `| ${String(index + 1)}（${verdict.unit.id}） | ${unitStatusLabel(verdict.status)} `
+      + `| ${coverage} | ${citationText(verdict)} | ${escapeCell(failureSummary(verdict))} |`,
     )
-  }
+  })
   return lines.join('\n')
 }
 
 /**
- * 渲染失败单元明细：原句 + 逐条失败 + 缺失项 + 来源状态。
+ * 渲染第五节「问题明细」：逐条展开未通过的陈述。
  *
- * 只展开 `unsupported` / `partial` / `unreachable` 三类：
- * `supported` 没有待修内容，`skipped` 是“内容太少不判定”，都不需要读者关注。
+ * 每条给出四块信息：原文、引用、结论与理由、问题逐项说明（含修改建议）。
+ * 只展开未通过的单元——通过的单元在第四节已经一目了然。
  *
  * @param report - 验证报告。
- * @returns Markdown 段落；没有失败单元时返回“无失败单元”的提示。
+ * @param threshold - 关键词覆盖率阈值（0~1），用于把“覆盖率 X%”放进上下文中解释。
+ * @returns Markdown 段落；没有未通过项时给一句说明。
  * @example
- * renderFailures(report)
- * // ### `u2` · ❌ 无支撑（覆盖率 21%）
- * // > 原句…
+ * renderProblems(report, 0.35)
+ * // ### 2（u2）：无支撑
+ * //
+ * // **原文**
+ * // > 启动耗时约 1500 毫秒 [2]
  */
-function renderFailures(report: VerificationReport): string {
+function renderProblems(report: VerificationReport, threshold: number): string {
   const failing = report.units.filter((verdict) => verdict.status === 'unsupported'
     || verdict.status === 'partial'
     || verdict.status === 'unreachable')
-  const lines: string[] = ['## 失败明细', '']
+  const lines: string[] = ['## 五、问题明细', '']
   if (failing.length === 0) {
-    lines.push('无失败单元。')
+    lines.push('没有需要修改的陈述。')
     return lines.join('\n')
   }
+
   for (const verdict of failing) {
-    lines.push(`### \`${verdict.unit.id}\` · ${statusBadge(verdict.status)} ${statusLabel(verdict.status)}`
-      + `（覆盖率 ${(verdict.coverage * 100).toFixed(0)}%）`)
+    const index = report.units.indexOf(verdict) + 1
+    lines.push(`### ${String(index)}（${verdict.unit.id}）：${unitStatusLabel(verdict.status)}`)
+    lines.push('')
+    lines.push('**原文**')
     lines.push('')
     lines.push(`> ${truncate(verdict.unit.sentence, 400)}`)
     lines.push('')
-    for (const failure of verdict.failures) {
-      lines.push(`- **${describeFailure(failure)}**（${failure.severity}）：${failure.detail}`)
-      if (failure.missing !== undefined && failure.missing.length > 0) {
-        const missing = failure.missing.slice(0, 8).map((item) => `\`${item}\``).join('、')
-        lines.push(`  - 缺失项：${missing}`)
-      }
-    }
-    if (verdict.unit.sources.length > 0) {
-      lines.push('')
-      lines.push('引用来源：')
-      for (const doc of verdict.unit.sources) {
-        const url = doc.url === undefined ? '' : ` · ${doc.url}`
-        const error = doc.error === undefined ? '' : `（${doc.error}）`
-        lines.push(`- ${sourceBadge(doc.status)} \`${doc.label}\`${url}${error}`)
-      }
-    }
-    if (verdict.evidence.length > 0) {
-      lines.push('')
-      lines.push('检索期可用证据：')
-      for (const doc of verdict.evidence) {
-        const url = doc.url === undefined ? '' : ` · ${doc.url}`
-        lines.push(`- \`${doc.label}\`${url}`)
-      }
+    lines.push(`**引用**：${citationText(verdict, true)}`)
+    lines.push('')
+    if (verdict.status === 'unreachable') {
+      // 没有正文可比对，任何“覆盖率”结论都会误导读者，这里只说事实。
+      lines.push(`**结论**：${unitStatusLabel(verdict.status)}。${unitStatusDetail(verdict.status)}。`
+        + '由于来源无法访问，本次没有进行内容比对。')
+    } else {
+      lines.push(`**结论**：${unitStatusLabel(verdict.status)}。${unitStatusDetail(verdict.status)}。`
+        + `关键词覆盖率为 ${(verdict.coverage * 100).toFixed(0)}%（判定阈值 ${threshold.toFixed(2)}），`
+        + `${coverageComment(verdict, threshold)}。`)
     }
     lines.push('')
+    if (verdict.failures.length > 0) {
+      lines.push('**问题与修改建议**')
+      lines.push('')
+      verdict.failures.forEach((failure, failureIndex) => {
+        const guide = FAILURE_GUIDE[failure.kind]
+        lines.push(`${String(failureIndex + 1)}. ${describeFailure(failure)}（影响程度：${severityLabel(failure.severity)}）`)
+        lines.push(`   - 问题说明：${guide.meaning}`)
+        lines.push(`   - 具体表现：${failure.detail}`)
+        if (failure.missing !== undefined && failure.missing.length > 0) {
+          const missing = failure.missing.slice(0, 8).map((item) => `\`${item}\``).join('、')
+          lines.push(`   - 未找到的内容：${missing}`)
+        }
+        lines.push(`   - 修改建议：${guide.fix}`)
+      })
+      lines.push('')
+    }
+    if (verdict.unit.sources.length > 0) {
+      lines.push('**引用来源**')
+      lines.push('')
+      for (const doc of verdict.unit.sources) {
+        const error = doc.error === undefined ? '' : `，原因：${doc.error}`
+        lines.push(`- ${sourceTitle(doc)}：${sourceStatusLabel(doc.status)}`
+          + `，获取方式为${originLabel(doc.origin)}${error}`)
+      }
+      lines.push('')
+    }
+    if (verdict.evidence.length > 0) {
+      lines.push('**检索期间可用的材料**')
+      lines.push('')
+      for (const doc of verdict.evidence) {
+        lines.push(`- ${sourceTitle(doc)}：可作为改写该句的依据`)
+      }
+      lines.push('')
+    }
   }
   return lines.join('\n').trimEnd()
 }
 
 /**
- * 渲染来源清单：报告里出现过的每份来源一行，标注可用性与渠道。
+ * 给关键词覆盖率补一句人话解释。
+ *
+ * 覆盖率只衡量“用词重合”，不衡量事实是否正确：数字与专名由独立检查负责。
+ * 报告必须把这一点说清楚，否则读者会误以为“覆盖率 100% 就等于没问题”。
+ *
+ * @param verdict - 单元结论。
+ * @param threshold - 判定阈值（0~1），由调用方从配置透传，避免报告层写死数值。
+ * @returns 一句解释。
+ * @example
+ * coverageComment(verdict, 0.35) // '用词重合度达标，但数字与来源不一致，仍判定为未通过'
+ */
+function coverageComment(verdict: UnitVerdict, threshold: number): string {
+  const high = verdict.coverage >= threshold
+  const numberFailed = verdict.failures.some((failure) => failure.kind === 'numeric-missing')
+  if (high && numberFailed) {
+    return '用词重合度达标，但数字与来源不一致，仍判定为未通过'
+  }
+  if (high) {
+    return '用词重合度达标'
+  }
+  return '用词重合度偏低，引用来源可能与该句主题无关'
+}
+
+/**
+ * 渲染第六节「来源清单」：报告里出现过的每份来源一行。
  *
  * @param report - 验证报告。
- * @returns Markdown 表格（含 `## 来源清单` 标题）；没有来源时给一句说明。
+ * @returns Markdown 表格（含 `## 六、来源清单` 标题）；没有来源时给一句说明。
  * @example
  * renderSources(report)
- * // | 来源 | 状态 | 渠道 | 链接 |
- * // | --- | --- | --- | --- |
- * // | `[1] docs` | ✅ 可用 | reference | https://… |
+ * // | 来源 | 状态 | 获取方式 | 地址 | 备注 |
  */
 function renderSources(report: VerificationReport): string {
   const sources = uniqueSources(report.units)
-  const lines: string[] = ['## 来源清单', '']
+  const lines: string[] = ['## 六、来源清单', '']
   if (sources.length === 0) {
     lines.push('没有解析出任何来源。')
     return lines.join('\n')
   }
-  lines.push('| 来源 | 状态 | 渠道 | 链接 |')
-  lines.push('| --- | --- | --- | --- |')
+  lines.push('| 来源 | 状态 | 获取方式 | 地址 | 备注 |')
+  lines.push('| --- | --- | --- | --- | --- |')
   for (const doc of sources) {
-    const status = `${sourceBadge(doc.status)} ${doc.status}`
-    const url = doc.url === undefined ? '—' : doc.url
-    lines.push(`| \`${escapeCell(doc.label)}\` | ${status} | ${doc.origin} | ${escapeCell(url)} |`)
+    const url = doc.url === undefined ? '无' : escapeCell(doc.url)
+    const note = doc.status === 'available'
+      ? `正文 ${String(doc.text.length)} 字`
+      : (doc.error ?? '无')
+    lines.push(`| ${escapeCell(doc.label)} | ${sourceStatusLabel(doc.status)} `
+      + `| ${originLabel(doc.origin)} | ${url} | ${escapeCell(note)} |`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * 渲染第七节「判定规则与术语」：把内部检查项翻译成人话。
+ *
+ * 报告要“通俗易懂”，最有效的一段就是这里——读者能自己判断
+ * 某条失败是否合理，而不是只能相信结论。
+ *
+ * @returns Markdown 段落（含 `## 七、判定规则与术语` 标题）。
+ * @example
+ * renderRules()
+ * // ## 七、判定规则与术语
+ * // | 检查项 | 判定方式 | 说明 |
+ */
+function renderRules(): string {
+  const lines: string[] = [
+    '## 七、判定规则与术语',
+    '',
+    '### 检查项',
+    '',
+    '| 检查项 | 判定方式 | 说明 |',
+    '| --- | --- | --- |',
+    '| 来源可用性 | 抓取引用地址并读取正文 | 打不开或没有正文的来源不会被当作“已核实” |',
+    '| 数字校验 | 草稿中的数字必须能在来源正文中找到 | 记错数字、或来源没有该数据，都会判定为未通过 |',
+    '| 专有名词校验 | 英文缩写、驼峰名称、引号内名称必须出现在来源中 | 防止出现来源里根本没有的产品名、模型名、数据集名 |',
+    '| 关键词覆盖率 | 草稿句与来源正文的关键词重合比例 | 比例过低说明引用来源可能与该句主题无关；阈值默认 0.35，可在配置中调整 |',
+    '| 引用指向性 | 作者-年份引用要求来源中出现该作者 | 防止引用错位到无关文献 |',
+    '',
+    '### 结论用词',
+    '',
+    '- **有支撑**：引用、数字与专有名词均在来源中找到。',
+    '- **部分支撑**：来源可读，但至少一项检查未通过。',
+    '- **缺少支撑**：至少一项检查未通过，需要人工修改。',
+    '- **来源不可达**：引用的来源全部无法访问，无法核对。',
+    '- **已跳过**：句子过短，不足以判定，不计入失败。',
+    '',
+    '### 失败类型',
+    '',
+  ]
+  const kinds: readonly FailKind[] = [
+    'no-source',
+    'source-unreachable',
+    'source-empty',
+    'numeric-missing',
+    'entity-missing',
+    'keyword-overlap-low',
+    'citation-mismatch',
+  ]
+  for (const kind of kinds) {
+    lines.push(`- **${describeFailure({ kind, severity: 'major', detail: '' })}**：${FAILURE_GUIDE[kind].meaning}`)
   }
   return lines.join('\n')
 }
@@ -385,8 +714,8 @@ function renderSources(report: VerificationReport): string {
 /**
  * 渲染草稿附录（折叠块）。
  *
- * 用 `<details>` 折叠：报告的主线是“结论与失败”，原文只作为复核材料，
- * 展开与否交给读者；四反引号围栏避免正文自身的 ``` 提前闭合代码块。
+ * 用 `<details>` 折叠：报告的主线是“结论与问题”，原文只作为复核材料，
+ * 展开与否交给读者；四反引号围栏避免正文自身的三反引号提前闭合代码块。
  *
  * @param report - 验证报告。
  * @param chars - 最多保留多少字（超出截断并注明）。
@@ -394,10 +723,6 @@ function renderSources(report: VerificationReport): string {
  * @example
  * renderDraft(report, 2000)
  * // <details><summary>展开原文（412 字）</summary>
- * // ````markdown
- * // …
- * // ````
- * // </details>
  */
 function renderDraft(report: VerificationReport, chars: number): string {
   const draft = report.draft
@@ -418,8 +743,8 @@ function renderDraft(report: VerificationReport, chars: number): string {
 /**
  * 渲染一份完整的 Markdown 报告。
  *
- * 段落顺序固定：抬头 → 结论 → 统计 → 单元明细 → 失败明细 → 来源清单 →（可选）草稿附录。
- * 前四段回答“过没过、差多少”，中间两段回答“差在哪”，最后一段留给复核。
+ * 章节顺序固定：一、报告概要 → 二、基本信息 → 三、统计指标 → 四、逐条陈述校验结果
+ * → 五、问题明细 → 六、来源清单 → 七、判定规则与术语 →（可选）附：被校验的草稿。
  *
  * @param report - L3 的验证报告（`verifyText()` 的返回值里的 `report`）。
  * @param options - 渲染选项；全部可选，缺省渲染标准报告（不含草稿）。
@@ -432,40 +757,40 @@ function renderDraft(report: VerificationReport, chars: number): string {
  *   coverageThreshold: config.coverageThreshold,
  *   includeDraft: config.reportIncludeDraft,
  * })
- * // markdown 以 '# CiteLoop 引用校验报告' 开头，之后是结论 / 统计 / 明细 / 来源
+ * // markdown 以 '# CiteLoop 引用校验报告' 开头，第二节是基本信息表
  * ```
  */
 export function renderMarkdownReport(report: VerificationReport, options: MarkdownReportOptions = {}): string {
   const title = options.title ?? DEFAULT_TITLE
   const draftChars = options.draftChars ?? DEFAULT_DRAFT_CHARS
-  const now = options.now ?? new Date()
-  const meta: string[] = [`- 生成时间：${formatTimestamp(now)}`]
-  if (options.mode !== undefined) {
-    const threshold = options.coverageThreshold === undefined
-      ? ''
-      : `（覆盖率阈值 ${options.coverageThreshold.toFixed(2)}）`
-    meta.push(`- 运行模式：\`${options.mode}\`${threshold}`)
-  }
-  meta.push(`- 被校验草稿：${String(report.draft.length)} 字 · 句子 ${String(report.stats.sentences)} 句`)
-
+  // 阈值只在报告里做解释用；缺省按 0.35 展示（与插件默认配置一致）。
+  const threshold = options.coverageThreshold ?? 0.35
   const lines: string[] = [
     `# ${title}`,
     '',
-    ...meta,
+    renderSummary(report),
     '',
-    renderConclusion(report),
+    renderBasics(report, options),
     '',
-    renderStatsTable(report),
+    renderMetrics(report),
     '',
-    renderUnitTable(report),
+    renderUnits(report),
     '',
-    renderFailures(report),
+    renderProblems(report, threshold),
     '',
     renderSources(report),
+    '',
+    renderRules(),
   ]
   if (options.includeDraft === true) {
     lines.push('', renderDraft(report, draftChars))
   }
-  lines.push('', '---', '', '> 由 CiteLoop 本地确定性生成（数字 / 专名 / 关键词覆盖率 / 引用指向性四类检查），未调用任何外部模型。')
+  lines.push(
+    '',
+    '---',
+    '',
+    '本报告由 CiteLoop 生成：校验全部在本地完成，采用确定性的文本比对，不调用任何大语言模型。'
+      + '报告内容仅反映校验时点可获取的来源，来源内容后续变更不在本次校验范围内。',
+  )
   return lines.join('\n')
 }

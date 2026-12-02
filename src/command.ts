@@ -121,7 +121,7 @@ async function executeCheckCommand(invocation: CommandInvocation, config: Resolv
   const { report } = await verifyText(draft.text, config, undefined, logStage)
   logVerdicts(report)
 
-  const head = report.allSupported ? '✔ 引用校验通过' : '✘ 引用校验未通过'
+  const head = report.allSupported ? '引用校验通过' : '引用校验未通过'
   const elapsed = formatMs(Date.now() - started)
   logDebug(`/citeloop 结论 ${report.allSupported ? 'pass' : 'needs-rewrite'}（耗时 ${elapsed}）`)
 

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 控制台可观测层：把 CiteLoop 每一步的判定结果实时打到终端。
  *
  * 四层流水线位置：贯穿 L1（触发）→ L2（解析/取证）→ L3（验证）→ L4（决策）的旁路，
@@ -312,10 +312,10 @@ export function logSteer(chars: number): void {
  * @returns 无返回值。
  * @example
  * logAbort('unstable-iteration', '连续两次失败单元相似度 92%，超过熔断阈值 85%')
- * // [citeloop] ⛔ 熔断 · cause=unstable-iteration · 连续两次…（红色）
+ * // [citeloop] ! 熔断 · cause=unstable-iteration · 连续两次…（红色）
  */
 export function logAbort(cause: string, reason: string): void {
-  emit(`${TAG} ${paint('⛔ 熔断', 31, 1)} · cause=${paint(cause, 33)} · ${reason}`)
+  emit(`${TAG} ${paint('! 熔断', 31, 1)} · cause=${paint(cause, 33)} · ${reason}`)
 }
 
 /**
@@ -389,8 +389,8 @@ export function logDebug(message: string): void {
  * @returns 无返回值。
  * @example
  * logReport(3211, 4)
- * // [citeloop] 📄 Markdown 报告 · 3211 字 （渲染 4ms）
+ * // [citeloop] Markdown 报告 · 3211 字 （渲染 4ms）
  */
 export function logReport(chars: number, ms: number): void {
-  emit(`${TAG} ${paint('📄 Markdown 报告', 36, 1)} · ${String(chars)} 字 ${paint(`（渲染 ${formatMs(ms)}）`, 90)}`)
+  emit(`${TAG} ${paint('Markdown 报告', 36, 1)} · ${String(chars)} 字 ${paint(`（渲染 ${formatMs(ms)}）`, 90)}`)
 }
