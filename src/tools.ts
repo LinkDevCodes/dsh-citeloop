@@ -8,6 +8,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ResolvedConfig } from './config.ts'
+import { CREDENTIAL_SECTION_TITLE, credentialSection } from './loginform.ts'
 import { formatMs, logDebug, logStage, logVerdicts } from './log.ts'
 import { formatReport, summarizeReport, verifyText } from './pipeline.ts'
 
@@ -84,9 +85,15 @@ export function registerCiteLoopTools(ctx: Context, config: ResolvedConfig): voi
         domains: config.allowedSources,
       })
       logVerdicts(result.report)
+      // 有来源要求登录时，把「该给什么凭据」一并带出：
+      // 模型据此可以引导用户，而不是反复改写一段读不到正文的引用。
+      const forms = await credentialSection(result.report, config)
+      const details = forms.length === 0
+        ? formatReport(result.report)
+        : [formatReport(result.report), '', `## ${CREDENTIAL_SECTION_TITLE}`, '', forms].join('\n')
       const output: CheckOutput = {
         summary: summarizeReport(result.report),
-        details: formatReport(result.report),
+        details,
         verdict: result.report.allSupported ? 'pass' : 'needs-rewrite',
       }
       logDebug(`citeloop_check 结论 ${output.verdict}（耗时 ${formatMs(Date.now() - started)}）`)

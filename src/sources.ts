@@ -22,6 +22,7 @@ import { withSources } from './extract.ts'
 import type { ResolvedConfig } from './config.ts'
 import { blocksToText, collapseWhitespace, looksLikeHtml, stripHtml, truncate } from './text.ts'
 import { credentialFor } from './auth.ts'
+import { credentialPath } from './store.ts'
 import { describePolicy, hostOf, isHostAllowed } from './policy.ts'
 
 /** 抓取单条 URL 的默认 UA。有些站点会对无 UA 请求直接返回 403。 */
@@ -194,7 +195,7 @@ export async function fetchSource(
       error: `本轮${describePolicy(activePolicy)}，该地址不在允许范围内`,
     }
   }
-  const credential = host === undefined ? undefined : credentialFor(host)
+  const credential = host === undefined ? undefined : credentialFor(host, credentialPath(config))
   try {
     const response = await fetch(url, {
       redirect: 'follow',
@@ -207,18 +208,28 @@ export async function fetchSource(
     })
     // 401/403 是「需要登录/权限」的确定信号，必须与普通网络失败区分开：
     // 前者的处理动作是“提供凭据”，后者才是“换来源或重试”。
+    // 顺手记下站点声明的认证方式，后面生成凭据采集表时用它决定推荐哪种凭据。
     if (response.status === 401 || response.status === 403) {
+      const schemes = authSchemesOf(response.headers)
       return {
         ...base,
         text: '',
         status: 'forbidden',
+        httpStatus: response.status,
+        ...(schemes.length === 0 ? {} : { authSchemes: schemes }),
         error: credential === undefined
           ? `HTTP ${String(response.status)}：该来源需要登录或权限不足，请配置凭据`
           : `HTTP ${String(response.status)}：已加载凭据但被拒绝，凭据可能已过期或权限不足`,
       }
     }
     if (!response.ok) {
-      return { ...base, text: '', status: 'unreachable', error: `HTTP ${String(response.status)}` }
+      return {
+        ...base,
+        text: '',
+        status: 'unreachable',
+        httpStatus: response.status,
+        error: `HTTP ${String(response.status)}`,
+      }
     }
     const raw = await response.text()
     // 先粗截断再清洗：有些页面正文有数 MB，先 strip 会白烧 CPU。
@@ -227,7 +238,14 @@ export async function fetchSource(
     // 302 到 /login、/sso 这类路径，等于“没凭据只给登录页”，按 forbidden 上报。
     const redirectedToLogin = response.redirected && /login|signin|sign-in|sso|auth/iu.test(pathOf(response.url))
     if (redirectedToLogin || looksLikeLoginWall(text)) {
-      return { ...base, text, status: 'forbidden', error: '该来源要求登录或订阅，当前没有可用凭据' }
+      return {
+        ...base,
+        text,
+        status: 'forbidden',
+        httpStatus: response.status,
+        ...(redirectedToLogin ? { loginUrl: response.url } : {}),
+        error: '该来源要求登录或订阅，当前没有可用凭据',
+      }
     }
     if (text.length < 20) {
       return { ...base, text, status: 'empty', error: '正文过短或为空' }
@@ -254,6 +272,27 @@ function pathOf(url: string): string {
   } catch {
     return url
   }
+}
+
+/**
+ * 从响应头里读出站点声明的认证方式（`www-authenticate`）。
+ *
+ * 例如 `WWW-Authenticate: Bearer realm="api"` → `['bearer']`；
+ * 有些站点同时列多种（`Basic ..., Bearer ...`），全部返回，让采集表把选项都摆出来。
+ *
+ * @param headers - 响应头。
+ * @returns 小写的认证方式列表；没有该头时返回空数组。
+ * @example
+ * authSchemesOf(new Headers({ 'www-authenticate': 'Bearer realm="x"' })) // ['bearer']
+ */
+function authSchemesOf(headers: Headers): string[] {
+  const raw = headers.get('www-authenticate')
+  if (raw === null || raw.trim().length === 0) return []
+  const schemes = raw
+    .split(',')
+    .map((part) => part.trim().split(/\s+/u)[0]?.toLowerCase() ?? '')
+    .filter((name) => name.length > 0)
+  return [...new Set(schemes)]
 }
 
 /**

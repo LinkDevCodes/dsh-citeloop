@@ -420,3 +420,24 @@ export function logDebug(message: string): void {
 export function logReport(chars: number, ms: number): void {
   emit(`${TAG} ${paint('Markdown 报告', 36, 1)} · ${String(chars)} 字 ${paint(`（渲染 ${formatMs(ms)}）`, 90)}`)
 }
+
+/**
+ * 检测到来源需要登录，已生成凭据采集表。
+ *
+ * 不受 `verbose` 影响：这是“需要用户动手”的唯一提示，
+ * 用户看到它才会去配 Cookie；静默掉等于让校验结果无从改善。
+ *
+ * @param hosts - 需要登录的站点域名（已去重，最多展示 4 个）。
+ * @returns 无返回值。
+ * @example
+ * logCredentialForm(['nature.com'])
+ * // [citeloop]   ⚑ 需要登录 1 个站点 · 已生成凭据采集表（nature.com）
+ */
+export function logCredentialForm(hosts: readonly string[]): void {
+  if (hosts.length === 0) return
+  const shown = hosts.slice(0, 4).join('、')
+  const suffix = hosts.length > 4 ? ` 等 ${String(hosts.length)} 个` : ''
+  emit(
+    `${TAG}   ${paint('⚑', 33, 1)} ${paint(`需要登录 ${String(hosts.length)} 个站点`, 33)} · 已生成凭据采集表（${shown}${suffix}）`,
+  )
+}

@@ -29,6 +29,7 @@ import {
   formatMs,
   logAbort,
   logAnnotate,
+  logCredentialForm,
   logDebug,
   logError,
   logEvidence,
@@ -43,6 +44,7 @@ import {
   logWarn,
   setVerbose,
 } from './log.ts'
+import { CREDENTIAL_SECTION_TITLE, credentialRequestsFrom, renderCredentialForms } from './loginform.ts'
 import { summarizeReport, verifyText } from './pipeline.ts'
 import { EvidenceRegistry, evidenceFromTool } from './sources.ts'
 import { TurnState } from './state.ts'
@@ -166,7 +168,7 @@ export function apply(ctx: Context, config: CiteLoopConfig): void {
   logReady(
     `CiteLoop v${VERSION} · mode=${options.mode} · 覆盖率阈值=${options.coverageThreshold.toFixed(2)} · `
     + `最多重写=${String(options.maxAttempts)} 次 · 工具=citeloop_check · `
-    + `命令=/citeloop, /citeloop-report, /citeloop-source · `
+    + `命令=/citeloop, /citeloop-report, /citeloop-source, /citeloop-login · `
     + `来源范围=${describePolicy({ domains: options.allowedSources })} · `
     + `详细日志=${options.verbose ? '开' : '关'}`,
   )
@@ -255,6 +257,10 @@ async function checkBeforeStopping(
   })
   const failing = failingVerdicts(report).map((verdict) => verdict.unit.id)
 
+  // 有来源要求登录/权限时，先解决“拿不到正文”这个前置条件：
+  // 此时让模型改写句子毫无意义（它拿不到的仍是同一份来源），把采集表交给用户才是下一步。
+  if (await askForCredentials(agent, session, report, options, turns, signal, ctx)) return
+
   if (decision.kind === 'pass') {
     recall(turns, session, state, draft, report.citationDensity, [])
     logPass(summarizeReport(report), Date.now() - started)
@@ -298,6 +304,70 @@ async function checkBeforeStopping(
     source: CONTEXT_SOURCE,
   }))
   logDebug(`已把熔断说明注入模型（${formatMs(Date.now() - started)}）`)
+}
+
+/**
+ * 若本轮有来源要求登录/权限，就把「凭据采集表」交给用户（必要时注入给模型展示）。
+ *
+ * 为什么插在决策之前：来源读不到时，让模型重写只是换一种说法继续没有依据；
+ * 真正缺的是访问凭据，所以先把这个前置条件告诉用户。
+ *
+ * 三种情况都不注入：
+ * - `mode` 不是 `rewrite`（`mark`/`off` 的语义是“不打扰用户”，只在日志里留痕）；
+ * - 配置里关掉了 `autoCredentialForm`（用户不想被自动探测打扰）；
+ * - 同一个站点在本会话里已经提示过（避免每回合重复贴同一张表）。
+ *
+ * @param agent - 正在结束回合的 agent，用于 `steer`。
+ * @param session - 会话对象，作为“是否提示过”的记忆键。
+ * @param report - 本轮验证报告（从中挑出 `status === 'forbidden'` 的来源）。
+ * @param options - 解析后的配置。
+ * @param turns - 会话级状态仓库，记录已提示过的站点。
+ * @param signal - 回合取消信号；已取消时不再注入。
+ * @param ctx - 插件上下文，只用于 `logger.warn`。
+ * @returns 真的注入了采集表时返回 `true`（调用方应当结束本次钩子处理）。
+ * @example
+ * // nature.com 返回 403，且本会话没提示过
+ * await askForCredentials(agent, session, report, options, turns, signal, ctx) // => true
+ */
+async function askForCredentials(
+  agent: Agent,
+  session: object,
+  report: Awaited<ReturnType<typeof verifyText>>['report'],
+  options: ReturnType<typeof resolveConfig>,
+  turns: TurnState,
+  signal: AbortSignal,
+  ctx: Context,
+): Promise<boolean> {
+  if (options.mode !== 'rewrite' || !options.autoCredentialForm) return false
+  const probes = await credentialRequestsFrom(report, options)
+  if (probes.length === 0) {
+    return false
+  }
+  const pending = probes.filter((probe) => !turns.hasAskedCredential(session, probe.host))
+  if (pending.length === 0) {
+    logDebug('需要登录的站点本会话都提示过了，跳过采集表注入')
+    return false
+  }
+  for (const probe of pending) turns.markAskedCredential(session, probe.host)
+  logCredentialForm(pending.map((probe) => probe.host))
+  ctx.logger.warn(`[citeloop] 需要用户提供登录凭据 · ${pending.map((probe) => probe.host).join('、')}`)
+  if (signal.aborted) {
+    logDebug('回合已被取消，放弃注入凭据采集表')
+    return false
+  }
+  const instruction = [
+    `【${CREDENTIAL_SECTION_TITLE}】本轮有 ${String(pending.length)} 个来源需要登录或权限，`
+      + '因此相关陈述无法核实。请把下面这张采集表**原样**展示给用户，'
+      + '说明按其中任一方式提供凭据后重新校验即可；不要编造、也不要猜测用户的账号或密码。',
+    '',
+    renderCredentialForms(pending, options),
+  ].join('\n')
+  agent.steer(createUserMessage({
+    content: [{ type: 'text', text: instruction }],
+    source: CONTEXT_SOURCE,
+  }))
+  logSteer(instruction.length)
+  return true
 }
 
 /**

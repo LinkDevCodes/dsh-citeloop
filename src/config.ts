@@ -69,6 +69,24 @@ export interface Config {
    * （`CITELOOP_CREDENTIALS` 环境变量 → `~/.citeloop/credentials.json`）。
    */
   credentialsFile: string
+  /**
+   * 是否允许 `/citeloop-login` 把凭据**写入**凭据文件。
+   *
+   * 默认 `true`（用户要求“永久保存常用站点登录信息”）。
+   * 在共享机器上可以关掉：此时读取仍然有效（环境变量与已有文件照样能用），
+   * 只是命令会拒绝落盘，提示改用 `CITELOOP_COOKIE_<HOST>` 环境变量。
+   */
+  credentialStore: boolean
+  /**
+   * 发现来源需要登录时，是否**自动**探测登录页并生成「凭据采集表」。
+   *
+   * 默认 `true`：探测只在来源范围内、且只请求该站点自己的页面（不带别的凭据）。
+   * 关掉后不再自动探测（少一次请求、少一点打扰），但 `/citeloop-login <域名>`
+   * 仍然可以按需生成采集表。
+   */
+  autoCredentialForm: boolean
+  /** 单回合最多探测几个站点（默认 3，上限 10），避免一回合串行探测拖慢回答。 */
+  maxLoginProbes: number
 }
 
 /** schemastery 配置 schema：cordis.yml 的 `config:` 与它做校验。 */
@@ -95,6 +113,9 @@ export const Config: z<Config> = z.object({
     .default([])
     .description('配置级来源范围（域名白名单；空表示不限制，可用 @站点 逐回合覆盖）'),
   credentialsFile: z.string().default('').description('登录凭据 JSON 路径（空表示默认位置）'),
+  credentialStore: z.boolean().default(true).description('是否允许 /citeloop-login 把凭据写入文件'),
+  autoCredentialForm: z.boolean().default(true).description('来源需要登录时自动生成凭据采集表'),
+  maxLoginProbes: z.natural().default(3).description('单回合最多探测几个站点'),
 })
 
 /** 已解析、已归一化的配置（值域被钳制过）。 */
@@ -125,6 +146,9 @@ export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   reportIncludeDraft: false,
   allowedSources: Object.freeze([]),
   credentialsFile: '',
+  credentialStore: true,
+  autoCredentialForm: true,
+  maxLoginProbes: 3,
 })
 
 /**
@@ -259,5 +283,8 @@ export function resolveConfig(
     reportIncludeDraft: source.reportIncludeDraft ?? DEFAULT_CONFIG.reportIncludeDraft,
     allowedSources: normalizeDomains(source.allowedSources, warn),
     credentialsFile: (source.credentialsFile ?? DEFAULT_CONFIG.credentialsFile).trim(),
+    credentialStore: source.credentialStore ?? DEFAULT_CONFIG.credentialStore,
+    autoCredentialForm: source.autoCredentialForm ?? DEFAULT_CONFIG.autoCredentialForm,
+    maxLoginProbes: Math.round(clamp(source.maxLoginProbes ?? NaN, 0, 10, DEFAULT_CONFIG.maxLoginProbes)),
   })
 }

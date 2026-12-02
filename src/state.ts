@@ -72,6 +72,43 @@ export class TurnState {
   private readonly policyBySession = new WeakMap<object, readonly string[]>()
 
   /**
+   * 会话对象 → 已经给用户提示过“需要登录”的站点集合。
+   *
+   * 用途：同一个站点在连续回合里都抓不到时，不要每回合都重新贴一遍采集表
+   * （那是噪声）；但用户换了站点或重新 `/citeloop-login` 后仍能再次收到提示。
+   */
+  private readonly askedCredentials = new WeakMap<object, Set<string>>()
+
+  /**
+   * 该站点是否已经在本会话里提示过“需要登录”。
+   *
+   * @param session - 宿主会话对象。
+   * @param host - 归一化后的站点域名。
+   * @returns 提示过返回 `true`；没提示过（或会话已释放）返回 `false`。
+   * @example
+   * states.markAskedCredential(session, 'nature.com')
+   * states.hasAskedCredential(session, 'nature.com') // true
+   */
+  hasAskedCredential(session: object, host: string): boolean {
+    return this.askedCredentials.get(session)?.has(host) ?? false
+  }
+
+  /**
+   * 记下“该站点已经提示过用户需要登录”，避免同会话重复打扰。
+   *
+   * @param session - 宿主会话对象。
+   * @param host - 归一化后的站点域名。
+   * @returns 无返回值。
+   * @example
+   * states.markAskedCredential(session, 'nature.com')
+   */
+  markAskedCredential(session: object, host: string): void {
+    const asked = this.askedCredentials.get(session)
+    if (asked === undefined) this.askedCredentials.set(session, new Set([host]))
+    else asked.add(host)
+  }
+
+  /**
    * 读取会话级来源范围。
    *
    * @param session - 宿主会话对象。
@@ -205,5 +242,6 @@ export class TurnState {
   reset(session: object): void {
     this.bySession.delete(session)
     this.policyBySession.delete(session)
+    this.askedCredentials.delete(session)
   }
 }

@@ -47,6 +47,14 @@ export interface MarkdownReportOptions {
   readonly draftChars?: number
   /** 生成时间；缺省用当前时间（测试可传固定值以获得稳定输出）。 */
   readonly now?: Date
+  /**
+   * 预渲染好的「登录凭据采集表」Markdown（来自 `loginform.ts`）。
+   *
+   * 传了就在「五、问题明细」之后插入 `## 六、登录凭据采集表` 一章，
+   * 并把它之后的两章顺延为「七、来源清单」「八、判定规则与术语」；
+   * 不传（或传空串）时报告结构与此前版本完全一致。
+   */
+  readonly credentialForms?: string
 }
 
 /** 每个失败类型对应的「问题说明」与「修改建议」。 */
@@ -94,8 +102,8 @@ const FAILURE_GUIDE: Readonly<Record<FailKind, FailureGuide>> = {
   },
   'source-forbidden': {
     meaning: '引用的来源需要登录或权限才能访问，本次没有读到正文，因此内容无法核对。',
-    fix: '为该站点配置访问凭据（见 README 的「需要登录的站点」），或改用公开可读的来源；'
-      + '若是用户自己的账号，请先让用户提供访问方式。',
+    fix: '用 `/citeloop-login <域名> cookie=<整行 Cookie>` 保存该站点的凭据（缺什么见报告里的凭据采集表），'
+      + '或改用公开可读的来源；若是用户自己的账号，请先让用户提供访问方式。',
   },
   'source-blocked': {
     meaning: '引用的来源不在本轮允许的站点范围内（用户用 `@站点` 或 `/citeloop-source` 限定了来源）。',
@@ -649,14 +657,15 @@ function coverageComment(verdict: UnitVerdict, threshold: number): string {
  * 渲染第六节「来源清单」：报告里出现过的每份来源一行。
  *
  * @param report - 验证报告。
+ * @param ordinal - 章节序号（有凭据采集表时为「七」，否则为「六」）。
  * @returns Markdown 表格（含 `## 六、来源清单` 标题）；没有来源时给一句说明。
  * @example
- * renderSources(report)
+ * renderSources(report, '六')
  * // | 来源 | 状态 | 获取方式 | 地址 | 备注 |
  */
-function renderSources(report: VerificationReport): string {
+function renderSources(report: VerificationReport, ordinal: string): string {
   const sources = uniqueSources(report.units)
-  const lines: string[] = ['## 六、来源清单', '']
+  const lines: string[] = [`## ${ordinal}、来源清单`, '']
   if (sources.length === 0) {
     lines.push('没有解析出任何来源。')
     return lines.join('\n')
@@ -680,15 +689,16 @@ function renderSources(report: VerificationReport): string {
  * 报告要“通俗易懂”，最有效的一段就是这里——读者能自己判断
  * 某条失败是否合理，而不是只能相信结论。
  *
+ * @param ordinal - 章节序号（有凭据采集表时为「八」，否则为「七」）。
  * @returns Markdown 段落（含 `## 七、判定规则与术语` 标题）。
  * @example
- * renderRules()
+ * renderRules('七')
  * // ## 七、判定规则与术语
  * // | 检查项 | 判定方式 | 说明 |
  */
-function renderRules(): string {
+function renderRules(ordinal: string): string {
   const lines: string[] = [
-    '## 七、判定规则与术语',
+    `## ${ordinal}、判定规则与术语`,
     '',
     '### 检查项',
     '',
@@ -709,6 +719,7 @@ function renderRules(): string {
     '- **来源不可达**：引用的来源全部无法访问，无法核对。',
     '- **已跳过**：句子过短，不足以判定，不计入失败。',
     '- 来源需要登录或权限、或不在允许范围内时，同样判为「缺少支撑」，并单独标出原因。',
+    '- 需要登录的来源会在报告里附一张「登录凭据采集表」，按其中的三种方式之一提供凭据即可。',
     '',
     '### 失败类型',
     '',
@@ -784,6 +795,10 @@ export function renderMarkdownReport(report: VerificationReport, options: Markdo
   const draftChars = options.draftChars ?? DEFAULT_DRAFT_CHARS
   // 阈值只在报告里做解释用；缺省按 0.35 展示（与插件默认配置一致）。
   const threshold = options.coverageThreshold ?? 0.35
+  const forms = options.credentialForms ?? ''
+  // 有采集表时它占掉「六」，后面两章顺延；报告章节号与实际顺序必须始终一致。
+  const sourcesOrdinal = forms.length > 0 ? '七' : '六'
+  const rulesOrdinal = forms.length > 0 ? '八' : '七'
   const lines: string[] = [
     `# ${title}`,
     '',
@@ -797,10 +812,11 @@ export function renderMarkdownReport(report: VerificationReport, options: Markdo
     '',
     renderProblems(report, threshold),
     '',
-    renderSources(report),
-    '',
-    renderRules(),
   ]
+  if (forms.length > 0) {
+    lines.push('## 六、登录凭据采集表', '', forms, '')
+  }
+  lines.push(renderSources(report, sourcesOrdinal), '', renderRules(rulesOrdinal))
   if (options.includeDraft === true) {
     lines.push('', renderDraft(report, draftChars))
   }

@@ -1,12 +1,14 @@
 /**
- * 斜杠命令：`/citeloop`（简版结论）与 `/citeloop-report`（Markdown 报告）。
+ * 斜杠命令：`/citeloop`（简版结论）、`/citeloop-report`（Markdown 报告）、
+ * `/citeloop-source`（限定来源站点）与 `/citeloop-login`（登录凭据）。
  *
- * 插件对外有五个入口，分工不同：
+ * 插件对外有六个入口，分工不同：
  * - `agent/turn-stopping` 钩子：回合结束时**自动**校验，会 steer 重写（index.ts）；
  * - `citeloop_check` 工具：**模型主动**预检自己的草稿（tools.ts）；
  * - `/citeloop` 命令：**用户主动**点名校验，结果直接回到输入框所在的对话里；
  * - `/citeloop-report` 命令：同上，但输出一份可粘贴、可存档的 Markdown 报告（report.ts）；
- * - `cancellation`（回合取消）等边界：一律放行，不阻断用户。
+ * - `/citeloop-source` 命令：设定“本会话只许引用哪些站点”（跨回合生效）；
+ * - `/citeloop-login` 命令：查看/保存站点登录凭据，并在需要时给出**凭据采集表**（loginform.ts）。
  *
  * 为什么做成“斜杠命令”而不是“@ 引用”：DSH 的输入框只有两种触发器——
  * `/` 是命令源（候选来自服务端的 `ctx.commands`，插件可以注册），
@@ -14,18 +16,28 @@
  * `@` 源的注册面是客户端（`ctx.inputTriggers.registerSource`），
  * 服务端 cordis 插件碰不到，所以服务端插件能被用户“叫出来”的唯一入口就是 `/`。
  *
- * 两条命令共享“取文本”这一段（`readDraft()`），差别只在取材之后的呈现：
+ * 前两条命令共享“取文本”这一段（`readDraft()`），差别只在取材之后的呈现：
  * 一条走屏幕摘要（`formatReport`），一条走完整文档（`renderMarkdownReport`）。
  * 校验本身完全一致，所以两份输出永远不会互相矛盾。
  */
 import type { CommandInvocation, CommandResult, CommandRuntime } from '@deepseek-ai/dsh-commands'
 import type { ResolvedConfig } from './config.ts'
+import {
+  AUTH_HELP_LINES,
+  CREDENTIAL_SECTION_TITLE,
+  credentialSection,
+  probeLogin,
+  renderCredentialForm,
+  savedMessage,
+} from './loginform.ts'
 import { formatMs, logDebug, logReport, logStage, logVerdicts } from './log.ts'
 import { lastAssistantText } from './messages.ts'
 import { formatReport, summarizeReport, verifyText } from './pipeline.ts'
 import { describePolicy, mergePolicies, normalizeHost } from './policy.ts'
 import { renderMarkdownReport } from './report.ts'
 import type { TurnState } from './state.ts'
+import type { CredentialInput } from './store.ts'
+import { credentialPath, listCredentials, removeCredential, saveCredential } from './store.ts'
 import type { SourcePolicy } from './types.ts'
 
 /** 命令名（不带前导斜杠）；用户在输入框里输入 `/citeloop` 触发简版结论。 */
@@ -36,6 +48,9 @@ export const REPORT_COMMAND_NAME = 'citeloop-report'
 
 /** 命令名（不带前导斜杠）；输入 `/citeloop-source` 设定本会话只允许引用哪些站点。 */
 export const SOURCE_COMMAND_NAME = 'citeloop-source'
+
+/** 命令名（不带前导斜杠）；输入 `/citeloop-login` 查看或保存站点登录凭据。 */
+export const LOGIN_COMMAND_NAME = 'citeloop-login'
 
 /** 不带参数时校验上一条回答的关键字，写成 `last` 更利于发现（也可直接回车）。 */
 const LAST_KEYWORD = 'last'
@@ -123,6 +138,174 @@ function sessionPolicy(invocation: CommandInvocation, config: ResolvedConfig, tu
 }
 
 /**
+ * 解析 `/citeloop-login <域名> cookie=… authorization=… header:名=值` 里的赋值部分。
+ *
+ * 为什么不用空格切分：Cookie 与令牌里普遍带空格（`a=1; b=2`、`Bearer eyJ…`），
+ * 按空格切会把一个值切成碎片。这里改为“找下一个 `key=` 的位置”来界定值，
+ * 因此值里可以有任意空白（但不能出现 `cookie=` 这类字面量，实际也不会）。
+ *
+ * @param text - 域名之后的原始输入。
+ * @returns 成功时给出可直接交给 `saveCredential()` 的输入；失败时给出人话原因。
+ * @example
+ * // 本文件内可直接调用（未导出）
+ * parseCredentialAssignments('cookie=a=1; b=2')
+ * // { ok: true, input: { headers: {}, cookie: 'a=1; b=2' } }
+ * parseCredentialAssignments('blah') // { ok: false, error: '…' }
+ */
+function parseCredentialAssignments(
+  text: string,
+): { ok: true; input: CredentialInput } | { ok: false; error: string } {
+  const pattern = /(cookie|authorization|header:[^\s=]+)\s*=/giu
+  const matches = [...text.matchAll(pattern)]
+  if (matches.length === 0) {
+    return {
+      ok: false,
+      error: '看不懂要保存什么。用法：/citeloop-login <域名> cookie=<整行 Cookie>，'
+        + '或 authorization=Bearer <token>，或 header:x-api-key=<值>。',
+    }
+  }
+  const headers: Record<string, string> = {}
+  let cookie: string | undefined
+  let authorization: string | undefined
+  for (let index = 0; index < matches.length; index += 1) {
+    const match = matches[index]!
+    const key = (match[1] ?? '').toLowerCase()
+    const valueStart = (match.index ?? 0) + match[0].length
+    // 值一直延伸到下一个 `key=` 之前；末尾的空白由 trim 收掉。
+    const valueEnd = index + 1 < matches.length ? (matches[index + 1]?.index ?? text.length) : text.length
+    const value = text.slice(valueStart, valueEnd).trim()
+    if (value.length === 0) return { ok: false, error: `${match[1] ?? '字段'} 的值是空的。` }
+    if (key === 'cookie') cookie = value
+    else if (key === 'authorization') authorization = value
+    else headers[key.slice('header:'.length)] = value
+  }
+  return {
+    ok: true,
+    input: {
+      headers,
+      ...(cookie === undefined ? {} : { cookie }),
+      ...(authorization === undefined ? {} : { authorization }),
+    },
+  }
+}
+
+/**
+ * 把一次保存涉及的凭据类型列出来（只列名字，不列值），用于回执文案。
+ *
+ * @param input - 已解析的凭据输入。
+ * @returns 形如 `['cookie', 'x-api-key']` 的类型名列表。
+ * @example
+ * // 本文件内可直接调用（未导出）
+ * kindsOf({ headers: {}, cookie: 'a=1' }) // ['cookie']
+ */
+function kindsOf(input: CredentialInput): string[] {
+  const kinds: string[] = []
+  if (input.cookie !== undefined) kinds.push('cookie')
+  if (input.authorization !== undefined) kinds.push('authorization')
+  for (const name of Object.keys(input.headers ?? {})) kinds.push(name)
+  return kinds
+}
+
+/**
+ * `/citeloop-login` 的执行体：查看已保存凭据、探测站点需要什么、保存或删除凭据。
+ *
+ * 四种用法：
+ * - 空输入：列出已保存的站点（只显示掩码）+ 完整用法；
+ * - `<域名>`：探测该站点，输出一张「凭据采集表」；
+ * - `<域名> clear`：删除该站点的凭据；
+ * - `<域名> cookie=… | authorization=… | header:名=值`：写入凭据文件。
+ *
+ * 写入受 `credentialStore` 开关约束：共享机器上可以关掉落盘，
+ * 此时仍然可以用环境变量（`CITELOOP_COOKIE_<HOST>`）提供凭据。
+ *
+ * @param invocation - 命令调用上下文；用到 `rawInput` 与取消信号。
+ * @param config - 解析后的配置；`credentialsFile` / `credentialStore` 都在这里。
+ * @returns `success` 携带回执或采集表；输入问题、未开启持久化用 `error`。
+ * @example
+ * // /citeloop-login                          → 已保存站点清单 + 用法
+ * // /citeloop-login nature.com               → 采集表（要什么、怎么给）
+ * // /citeloop-login nature.com cookie=a=1;b=2 → 保存 cookie
+ * // /citeloop-login nature.com clear         → 删除
+ */
+async function executeLoginCommand(invocation: CommandInvocation, config: ResolvedConfig): Promise<CommandResult> {
+  const raw = invocation.rawInput.trim()
+  const path = credentialPath(config)
+  const saved = listCredentials(config)
+
+  if (raw.length === 0) {
+    const lines = [`凭据文件：${path}`, `已保存 ${String(saved.length)} 个站点。`]
+    for (const item of saved) {
+      lines.push(`- ${item.host} · ${item.kinds.join('、')} · ${item.masked}`)
+    }
+    lines.push('', ...AUTH_HELP_LINES)
+    return { kind: 'success', text: lines.join('\n') }
+  }
+
+  const [hostToken] = raw.split(/\s+/u)
+  const host = hostToken === undefined ? undefined : normalizeHost(hostToken)
+  if (host === undefined) {
+    return {
+      kind: 'error',
+      text: `不是合法域名：${hostToken ?? ''}。示例：/citeloop-login nature.com 或 /citeloop-login nature.com cookie=…`,
+    }
+  }
+  // 域名之后的部分原样保留（值里可能含空格），所以按原文切片而不是用 split 结果拼回。
+  const rest = raw.slice((hostToken ?? '').length).trim()
+
+  if (informationRequest(rest)) {
+    logDebug(`/${LOGIN_COMMAND_NAME} 探测 ${host}`)
+    const probe = await probeLogin(`https://${host}/`, config)
+    return { kind: 'success', text: renderCredentialForm(probe, config) }
+  }
+
+  if (!config.credentialStore) {
+    return {
+      kind: 'error',
+      text: '配置里关闭了 credentialStore，不会把凭据写进文件。'
+        + `改用环境变量：CITELOOP_COOKIE_${host.replace(/[^a-z0-9]+/giu, '_').toUpperCase()}=<整行 Cookie>。`,
+    }
+  }
+
+  if (rest.toLowerCase() === 'clear') {
+    const removed = removeCredential(host, config)
+    return {
+      kind: 'success',
+      text: removed ? `${host}：已删除保存的凭据。` : `${host}：没有保存过的凭据。`,
+    }
+  }
+
+  const parsed = parseCredentialAssignments(rest)
+  if (!parsed.ok) return { kind: 'error', text: parsed.error }
+
+  const stored = saveCredential(host, parsed.input, config)
+  if (!stored.ok) return { kind: 'error', text: stored.error }
+  const kinds = kindsOf(parsed.input)
+  logDebug(`/${LOGIN_COMMAND_NAME} 已保存 ${host}：${kinds.join('、')}`)
+  return {
+    kind: 'success',
+    text: [
+      savedMessage(host, kinds, parsed.input.cookie ?? parsed.input.authorization ?? '', stored.path),
+      '下一轮校验就会带上它。若站点仍然拒绝，通常是凭据过期、或还需要额外请求头（用 header:名=值 补）。',
+    ].join('\n'),
+  }
+}
+
+/**
+ * 判断 `/citeloop-login` 的剩余输入是不是“只想问问要什么”。
+ *
+ * @param rest - 域名之后的原始输入（已 trim）。
+ * @returns 为空或为 `?` / `info` / `probe` / `采集` / `查看` 时返回 `true`。
+ * @example
+ * // 本文件内可直接调用（未导出）
+ * informationRequest('') // true
+ * informationRequest('cookie=a=1') // false
+ */
+function informationRequest(rest: string): boolean {
+  const lower = rest.toLowerCase()
+  return rest.length === 0 || ['?', 'info', 'probe', 'what', '采集', '采集表', '查看'].includes(lower)
+}
+
+/**
  * `/citeloop` 的执行体：取文本 → 跑 `verifyText` → 把屏幕摘要回填给输入框。
  *
  * 失败一律以 `kind: 'error'` 返回而不是抛异常：`error` 会作为一条提示显示给用户，
@@ -164,10 +347,13 @@ async function executeCheckCommand(
   const elapsed = formatMs(Date.now() - started)
   logDebug(`/citeloop 结论 ${report.allSupported ? 'pass' : 'needs-rewrite'}（耗时 ${elapsed}）`)
 
-  return {
-    kind: 'success',
-    text: [head, summarizeReport(report), '', formatReport(report)].join('\n'),
-  }
+  // 有来源要求登录时，把「该给什么凭据」的采集表直接附在结论后面，
+  // 这样用户不必再去翻 README 猜自己要复制的到底是 Cookie 还是令牌。
+  const forms = await credentialSection(report, config)
+  const parts = [head, summarizeReport(report), '', formatReport(report)]
+  if (forms.length > 0) parts.push('', `## ${CREDENTIAL_SECTION_TITLE}`, '', forms)
+
+  return { kind: 'success', text: parts.join('\n') }
 }
 
 /**
@@ -219,11 +405,15 @@ async function executeReportCommand(
   }
   logVerdicts(report)
 
+  // 报告里也放一份采集表：报告常被存档/转发，缺了「怎么补凭据」就无法复现。
+  const forms = await credentialSection(report, config)
+
   const renderStarted = Date.now()
   const markdown = renderMarkdownReport(report, {
     mode: config.mode,
     coverageThreshold: config.coverageThreshold,
     includeDraft: config.reportIncludeDraft,
+    ...(forms.length === 0 ? {} : { credentialForms: forms }),
   })
   logReport(markdown.length, Date.now() - renderStarted)
   logDebug(`/${REPORT_COMMAND_NAME} 结论 ${report.allSupported ? 'pass' : 'needs-rewrite'}（总耗时 ${formatMs(Date.now() - started)}）`)
@@ -368,8 +558,17 @@ export function registerCiteLoopCommand(commands: CommandRuntime, config: Resolv
     },
     handler: (invocation: CommandInvocation): CommandResult => executeSourceCommand(invocation, config, turns),
   })
-  logDebug(`已注册命令 /${COMMAND_NAME}、/${REPORT_COMMAND_NAME} 与 /${SOURCE_COMMAND_NAME}`
+  commands.register({
+    name: LOGIN_COMMAND_NAME,
+    description: '查看或保存站点登录凭据，并在需要时给出采集表（CiteLoop）；不带参数显示已保存的站点',
+    input: {
+      hint: '[<域名> [cookie=…|authorization=…|header:名=值|clear]]',
+    },
+    handler: (invocation: CommandInvocation): Promise<CommandResult> => executeLoginCommand(invocation, config),
+  })
+  logDebug(`已注册命令 /${COMMAND_NAME}、/${REPORT_COMMAND_NAME}、/${SOURCE_COMMAND_NAME} 与 /${LOGIN_COMMAND_NAME}`
     + `（/${COMMAND_NAME} 校验上一条回答，/${COMMAND_NAME} <文本> 校验给定文本，`
     + `/${REPORT_COMMAND_NAME} 输出 Markdown 报告，`
-    + `/${SOURCE_COMMAND_NAME} <域名…> 限定来源范围）`)
+    + `/${SOURCE_COMMAND_NAME} <域名…> 限定来源范围，`
+    + `/${LOGIN_COMMAND_NAME} 查看或保存站点凭据）`)
 }

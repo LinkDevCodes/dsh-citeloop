@@ -16,9 +16,8 @@
  * - **凭据只发给策略允许的站点**（由 `sources.ts` 保证），避免把 cookie 泄露给第三方；
  * - **任何日志、报告、反馈包都不输出凭据内容**，只输出“某站点已加载凭据（类型、长度）”。
  */
-import { existsSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { credentialPath, readTable, resetTableCache } from './store.ts'
+import type { CredentialTable, StoredCredential } from './store.ts'
 
 /** 单个站点的凭据。 */
 export interface Credential {
@@ -28,18 +27,30 @@ export interface Credential {
   readonly source: 'env' | 'file'
 }
 
-/** 凭据文件里单个站点的原始形状。 */
-interface CredentialEntry {
-  readonly cookie?: string
-  readonly authorization?: string
-  readonly headers?: Readonly<Record<string, string>>
+/**
+ * 读取凭据文件（带缓存，实际读取逻辑在 `store.ts`）。
+ *
+ * 文件不存在、格式错误一律当作“没有凭据”，不抛错。
+ *
+ * @param path - 凭据文件路径；缺省取 `CITELOOP_CREDENTIALS` 或 `~/.citeloop/credentials.json`。
+ * @returns 凭据表（可能为空对象）。
+ * @example
+ * loadCredentialFile('C:/Users/link/.citeloop/credentials.json')
+ * // { 'nature.com': { cookie: 'session=…' } }
+ */
+export function loadCredentialFile(path: string = credentialPath()): CredentialTable {
+  return readTable(path)
 }
 
-/** 凭据文件内容：站点 → 凭据。 */
-type CredentialFile = Readonly<Record<string, CredentialEntry>>
-
-/** 缓存：凭据文件只读一次，避免每次抓取都碰磁盘。 */
-let fileCache: CredentialFile | undefined
+/**
+ * 清空凭据文件缓存（测试用；写文件之后也需要调用）。
+ *
+ * @example
+ * resetCredentialCache()
+ */
+export function resetCredentialCache(): void {
+  resetTableCache()
+}
 
 /**
  * 把域名编码成环境变量后缀：`nature.com` → `NATURE_COM`。
@@ -56,42 +67,6 @@ export function hostEnvSuffix(host: string): string {
 }
 
 /**
- * 读取凭据文件（带缓存）。文件不存在、格式错误一律当作“没有凭据”，不抛错。
- *
- * @param path - 凭据文件路径；缺省取 `CITELOOP_CREDENTIALS` 或 `~/.citeloop/credentials.json`。
- * @returns 凭据表（可能为空对象）。
- * @example
- * loadCredentialFile('C:/Users/link/.citeloop/credentials.json')
- * // { 'nature.com': { cookie: 'session=…' } }
- */
-export function loadCredentialFile(path?: string): CredentialFile {
-  if (fileCache !== undefined) return fileCache
-  const target = path ?? process.env['CITELOOP_CREDENTIALS'] ?? join(homedir(), '.citeloop', 'credentials.json')
-  if (!existsSync(target)) {
-    fileCache = {}
-    return fileCache
-  }
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(target, 'utf8'))
-    fileCache = typeof parsed === 'object' && parsed !== null ? (parsed as CredentialFile) : {}
-  } catch {
-    // 文件坏了不该让整轮校验失败：当作没有凭据，后面会以 401/403 的形式暴露出来。
-    fileCache = {}
-  }
-  return fileCache
-}
-
-/**
- * 清空凭据文件缓存（测试用；长期运行的进程一般不需要调用）。
- *
- * @example
- * resetCredentialCache()
- */
-export function resetCredentialCache(): void {
-  fileCache = undefined
-}
-
-/**
  * 在凭据文件里按“精确 → 上级域”的顺序查找某个站点的凭据。
  *
  * 例：文件里配了 `nature.com`，请求 `papers.nature.com` 时也会命中，
@@ -105,8 +80,8 @@ export function resetCredentialCache(): void {
  */
 export function findEntry(
   host: string,
-  table: CredentialFile = loadCredentialFile(),
-): CredentialEntry | undefined {
+  table: CredentialTable = loadCredentialFile(),
+): StoredCredential | undefined {
   const normalized = host.toLowerCase()
   const direct = table[normalized]
   if (direct !== undefined) return direct
@@ -126,6 +101,7 @@ export function findEntry(
  * 环境变量优先于文件：临时排查时设一个变量就能覆盖文件里的旧 cookie。
  *
  * @param host - 归一化域名。
+ * @param path - 凭据文件路径；缺省走 `credentialPath()`（配置 > 环境变量 > 用户目录）。
  * @returns 可直接并入请求头的凭据；没有配置时返回 `undefined`。
  * @example
  * ```ts
@@ -133,7 +109,7 @@ export function findEntry(
  * credentialFor('nature.com') // { headers: { cookie: 'session=abc' }, source: 'env' }
  * ```
  */
-export function credentialFor(host: string): Credential | undefined {
+export function credentialFor(host: string, path: string = credentialPath()): Credential | undefined {
   // 环境变量按“从具体到宽泛”逐级尝试：配了 `NATURE_COM` 就能覆盖
   // `papers.nature.com` 的请求，不必为每个子域单独设一遍。
   const envHeaders: Record<string, string> = {}
@@ -151,7 +127,7 @@ export function credentialFor(host: string): Credential | undefined {
   }
   if (Object.keys(envHeaders).length > 0) return { headers: envHeaders, source: 'env' }
 
-  const entry = findEntry(host)
+  const entry = findEntry(host, readTable(path))
   if (entry === undefined) return undefined
   const headers: Record<string, string> = {}
   if (entry.cookie !== undefined && entry.cookie.trim().length > 0) headers['cookie'] = entry.cookie.trim()
@@ -193,6 +169,7 @@ export function describeCredential(host: string, credential: Credential | undefi
  */
 export const AUTH_GUIDE = [
   '需要登录/订阅的站点请先配置凭据：',
-  '1) 临时：设置环境变量 CITELOOP_COOKIE_<域名大写>（如 CITELOOP_COOKIE_NATURE_COM）或 CITELOOP_AUTH_<域名大写>；',
-  '2) 长期：在 ~/.citeloop/credentials.json 里按 { "站点": { "cookie": "…" } } 配置，或用 CITELOOP_CREDENTIALS 指定文件路径。',
+  '1) 一次性保存（写进凭据文件，下次直接用）：/citeloop-login <域名> cookie=<整行 Cookie>',
+  '2) 临时：设置环境变量 CITELOOP_COOKIE_<域名大写>（如 CITELOOP_COOKIE_NATURE_COM）或 CITELOOP_AUTH_<域名大写>；',
+  '3) 长期：在 ~/.citeloop/credentials.json 里按 { "站点": { "cookie": "…" } } 配置，或用 CITELOOP_CREDENTIALS / credentialsFile 指定文件路径。',
 ].join('')

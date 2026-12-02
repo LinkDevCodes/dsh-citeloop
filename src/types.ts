@@ -79,6 +79,12 @@ export interface SourceDoc {
   readonly status: SourceStatus
   /** 失败原因（HTTP 状态码、超时、空正文等）。 */
   readonly error?: string
+  /** 抓取时的 HTTP 状态码（网络层失败时没有）。 */
+  readonly httpStatus?: number
+  /** 被重定向到的登录页地址（识别出登录墙时才有），用于生成凭据采集表。 */
+  readonly loginUrl?: string
+  /** 站点声明的认证方式（来自 `www-authenticate`，如 `bearer` / `basic`）。 */
+  readonly authSchemes?: readonly string[]
 }
 
 /** 正文中的一处引用标记。 */
