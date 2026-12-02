@@ -17,10 +17,10 @@
  * @example
  * ```ts
  * import { VERSION } from './version.ts'
- * VERSION // '1.0.0'
+ * VERSION // '1.0.1'
  * ```
  */
-export const VERSION = '1.0.0'
+export const VERSION = '1.0.1'
 
 /**
  * 版本号的严格 SemVer 校验正则（供自测与发布脚本复用）。

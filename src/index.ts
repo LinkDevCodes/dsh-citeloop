@@ -15,7 +15,7 @@
  * 同时作用于取证（范围外的地址不抓、不请求凭据）、验证（判 `source-blocked`）与决策
  * （该站点一个可读来源都没有 → 熔断 `source-policy-unmet`）。
  *
- * 详见 `dsh-citeloop/proposal.md`。
+ * 设计思路与完整用法见 README 的「工作原理」一节。
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
