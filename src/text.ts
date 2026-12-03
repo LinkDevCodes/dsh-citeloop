@@ -25,14 +25,18 @@ const STOPWORDS = new Set([
 ])
 
 /**
- * 中文单字停用词。
+ * 中文单字停用词（虚词、量词、常见后缀）。
  *
- * 中文没有空格分词，本文件用「汉字二元组（bigram）」近似词元：
- * “检索增强生成” → 检索/索增/增强/强生/生成。
- * 二元组会天然带上大量虚词组合，因此单字停用词只在「长度为 1 的独立汉字片段」上生效，
- * 避免把“的”拆进 bigram 后误判。
+ * ICU 分词会把不少复合词拆成单字（`耗时` → `耗`+`时`），所以这里只收
+ * “单独出现时不承载信息”的字；其余连续单字会在 {@link collectWords} 里合并回词，
+ * 避免出现 `在酸` `性介` `质中` 这类不成词的碎片。
  */
-const HAN_STOPWORDS = new Set('的了是在和与及或而也有这那其之为对从被把并等中上下个我你他她它不'.split(''))
+const HAN_STOPWORDS = new Set(
+  ('的了着过是在和与及或而也有这那其之为对从被把并等中上下个我你他她它不'
+    + '于由以就都也很更最可能将已经还但且因此若如则么什怎样些时版约性化者第秒条目页度值种该此每各'
+    + '用对把被让给向从按照关于通过进行以及')
+    .split(''),
+)
 
 /** 一句话连同它在原文里的位置。 */
 export interface Sentence {
@@ -92,8 +96,14 @@ export function normalizeText(input: string): string {
 /**
  * 句子切分。
  *
- * 断句符：中文句号/问号/叹号/分号、换行、以及「英文句点 + 空白 + 大写/数字/引号」。
- * 英文句点必须跟空白和大写才断句，避免把 `v1.2`、`e.g.`、`3.5` 切断。
+ * 断句符：中文句号/问号/叹号/分号、空行、列表项起始位置，以及
+ * 「英文句点 + 空白 + 大写/数字/引号」。英文句点必须跟空白和大写才断句，
+ * 避免把 `v1.2`、`e.g.`、`3.5` 切断。
+ *
+ * **单个换行不断句**：从 PDF、网页或邮件里粘贴的段落常带硬换行，
+ * 若按换行切分，一句完整的话会被拆成两个半句（“……延迟为” + “1200ms。”），
+ * 两半各自去比对都找不到依据，于是整句被误判为无支撑。
+ * 这里只把空行（段落边界）与列表项开头当作断点，其余换行视为排版换行。
  *
  * @param text - 草稿全文；允许为空串。
  * @returns 非空句子数组，偏移基于原文（断句符本身不计入句子）。
@@ -104,8 +114,26 @@ export function normalizeText(input: string): string {
  * // => [{ text: '第一句', start: 0, end: 3 }, { text: '第二句', start: 4, end: 7 }]
  * ```
  */
+/**
+ * 断句：中英文终止标点、空行、列表项起始位置。
+ *
+ * **单个换行不断句**：从 PDF、网页或邮件里粘贴的段落常带硬换行，
+ * 若按换行切分，一句完整的话会被拆成两个半句（“……延迟为” + “1200ms。”），
+ * 两半各自去比对都找不到依据，于是整句被误判为无支撑。
+ * 这里只把空行（段落边界）与列表项开头当作断点，其余换行视为排版换行。
+ *
+ * @param text - 草稿全文；允许为空串。
+ * @returns 非空句子数组，偏移基于原文（断句符本身不计入句子）；句内可能保留换行。
+ * @example
+ * ```ts
+ * import { splitSentences } from './text'
+ * splitSentences('第一句。第二句！')
+ * // => [{ text: '第一句', start: 0, end: 3 }, { text: '第二句', start: 4, end: 7 }]
+ * splitSentences('该服务延迟为\n1200ms。') // => 一个句子，而不是两个
+ * ```
+ */
 export function splitSentences(text: string): Sentence[] {
-  const pattern = /[。！？；!?;]+|\n+|\.[ \t]+(?=[A-Z0-9“"（(])/g
+  const pattern = /[。！？；!?;]+|\n[ \t]*\n|\n(?=[ \t]*(?:[-*+•]|\d+[.)])[ \t])|\.[ \t]+(?=[A-Z0-9“"（(])/g
   const sentences: Sentence[] = []
   let cursor = 0
   /**
@@ -136,13 +164,93 @@ export function splitSentences(text: string): Sentence[] {
 const LATIN_WORD = /[a-z][a-z0-9+#._-]*/g
 /** 连续汉字片段。 */
 const HAN_RUN = /\p{Script=Han}+/gu
+/** 纯数字词元（数字由锚点专项比对，不走关键词）。 */
+const NUMBER_ONLY = /^\d+$/u
+
+/** 分段器缓存：`null` 表示尚未初始化，`undefined` 表示运行环境不支持。 */
+let wordSegmenter: Intl.Segmenter | undefined | null = null
 
 /**
- * 分词：英文按词、中文按二元组。
+ * 取一个按**词**切分的分段器（中文按词、英文按词）。
  *
- * 为什么用 bigram 而不是引入分词词典：
- * 验证器必须是**确定性且零依赖**的；bigram 对“检索增强 / 增强生成”这类
- * 中文学术短语有足够召回，且不会因为词典版本变化导致阈值漂移。
+ * 为什么不再用二元组：bigram 会把「酸性介质中」切成 `在酸/酸性/性介/介质/质中/于`，
+ * 报告里就会出现不成词的碎片，用户无法判断到底缺了什么。`Intl.Segmenter`
+ * 是 Node 内置的 ICU 分词，中文得到的是「酸性」「介质」这样的整词，且零依赖。
+ *
+ * @returns 分段器；运行环境缺少 `Intl.Segmenter` 时返回 `undefined`。
+ */
+function getSegmenter(): Intl.Segmenter | undefined {
+  if (wordSegmenter !== null) return wordSegmenter
+  try {
+    wordSegmenter = typeof Intl.Segmenter === 'function'
+      ? new Intl.Segmenter(['zh-Hans', 'en'], { granularity: 'word' })
+      : undefined
+  } catch {
+    wordSegmenter = undefined
+  }
+  return wordSegmenter
+}
+
+/** 单个汉字是否属于“不承载信息”的字（虚词、量词、常见后缀）。 */
+function isStopChar(char: string): boolean {
+  return HAN_STOPWORDS.has(char)
+}
+
+/**
+ * 把 ICU 分词结果整理成关键词。
+ *
+ * ICU 对中文复合词经常拆成单字（`耗时` → `耗`+`时`、`插件` → `插`+`件`），
+ * 因此把**连续的非虚词单字**合并回一个词（最多三个字），再丢掉剩下的单字。
+ * 这样既不会留下 `性介` `质中` 这类碎片，也不会把 `耗时` 拆成两个无意义的字。
+ *
+ * @param pieces - 分词器给出的词片段（已小写）。
+ * @returns 关键词列表。
+ */
+function collectWords(pieces: readonly string[]): string[] {
+  const tokens: string[] = []
+  /** 统一过滤：纯数字、英文停用词、全虚词组成的片段都不进关键词表。 */
+  const push = (word: string): void => {
+    if (word.length === 0) return
+    if (NUMBER_ONLY.test(word)) return
+    if (/^[a-z]/u.test(word)) {
+      if (!STOPWORDS.has(word)) tokens.push(word)
+      return
+    }
+    // 整词都由虚词字组成（`中的`、`这个`）时没有信息量。
+    if ([...word].every((char) => isStopChar(char))) return
+    tokens.push(word)
+  }
+  let index = 0
+  while (index < pieces.length) {
+    const current = pieces[index] ?? ''
+    if (current.length === 1 && /\p{Script=Han}/u.test(current) && !isStopChar(current)) {
+      let merged = current
+      let next = index + 1
+      while (
+        merged.length < 3
+        && next < pieces.length
+        && (pieces[next] ?? '').length === 1
+        && /\p{Script=Han}/u.test(pieces[next] ?? '')
+        && !isStopChar(pieces[next] ?? '')
+      ) {
+        merged += pieces[next] ?? ''
+        next += 1
+      }
+      push(merged)
+      index = next
+      continue
+    }
+    if (!(current.length === 1 && /\p{Script=Han}/u.test(current))) push(current)
+    index += 1
+  }
+  return tokens
+}
+
+/**
+ * 分词：中文按词、英文按词（使用内置 ICU 分词器）。
+ *
+ * 退化为二元组只在没有 `Intl.Segmenter` 的老环境里发生——那时宁可召回高一点，
+ * 也不能因为缺少分词能力直接判「来源无支撑」。
  *
  * @param text - 任意文本（草稿句或来源正文）。
  * @returns 词元数组；大小写已归一并含重复，调用方按需用 {@link uniqueTokens} 去重。
@@ -150,11 +258,24 @@ const HAN_RUN = /\p{Script=Han}+/gu
  * ```ts
  * import { tokenize } from './text'
  * tokenize('the study of BERT') // => ['study', 'bert']
- * tokenize('检索增强') // => ['检索', '索增', '增强']
+ * tokenize('酸性介质中的稳定性') // => ['酸性', '介质', '稳定性']
  * ```
  */
 export function tokenize(text: string): string[] {
+  // 汉字 + 大写字母开头的术语（`维生素C`、`布洛芬A`）要先认出来：
+  // 分词器会把它们拆成 `维生素` + `c`，拆开后就只是两个普通词，
+  // 无法表达“这是一个专有名词，必须整体出现在来源里”。
+  const compounds = new Set(compoundTerms(text).map((term) => term.toLowerCase()))
   const normalized = normalizeText(text)
+  const segmenter = getSegmenter()
+  if (segmenter !== undefined) {
+    const pieces: string[] = []
+    for (const piece of segmenter.segment(normalized)) {
+      if (!piece.isWordLike) continue
+      pieces.push(piece.segment.toLowerCase())
+    }
+    return mergeCompounds(collectWords(pieces), compounds)
+  }
   const tokens: string[] = []
   for (const match of normalized.matchAll(LATIN_WORD)) {
     const word = match[0].replace(/[._-]+$/, '')
@@ -173,7 +294,142 @@ export function tokenize(text: string): string[] {
       tokens.push(bigram)
     }
   }
-  return tokens
+  return mergeCompounds(tokens, compounds)
+}
+
+/** 汉字 + 拉丁字母组成的术语：`维生素C`、`布洛芬A`、`白细胞介素G`。 */
+const MIXED_TERM = /([\p{Script=Han}]{2,4})([A-Z][A-Za-z0-9]*(?:[-–][A-Za-z0-9]+)*)/gu
+/** 术语里的汉字部分：2~8 个字，且都是汉字。 */
+const HAN_TERM = /^[\p{Script=Han}]{2,8}$/u
+/** 术语里的拉丁字母部分：必须大写字母开头（`C`、`B1`、`IL-6`）。 */
+const LATIN_TERM = /^[A-Z][A-Za-z0-9]*(?:[-–][A-Za-z0-9]+)*$/u
+
+/**
+ * 找出文本里“汉字 + 大写字母”的复合术语。
+ *
+ * 只收大写字母开头的（`维生素C` 收，`测试abc` 不收）：小写英文多半是普通词或变量名，
+ * 当成专名会把正常句子误判成“来源里缺专名”。
+ *
+ * 用分词器判断汉字部分在哪里结束：正则做不到——贪婪匹配会把 `测定维生素C`
+ * 整个当成汉字前缀（`[\p{Script=Han}]{1,8}` 会一直吃到 `维` 之前），
+ * 而实际术语只有 `维生素C`。
+ *
+ * @param text - 原始文本（不要先转小写，否则认不出大写字母）。
+ * @returns 术语串列表（保持原文写法，可能重复）。
+ * @example
+ * ```ts
+ * compoundTerms('维生素C 与维生素B1') // => ['维生素C', '维生素B1']
+ * compoundTerms('测定维生素C的含量') // => ['维生素C']
+ * ```
+ */
+function compoundTerms(text: string): string[] {
+  const terms: string[] = []
+  const segmenter = getSegmenter()
+  if (segmenter === undefined) {
+    // 没有分词器时退化为“最多 4 个汉字前缀”，宁可少认也不要多认。
+    for (const match of text.matchAll(MIXED_TERM)) terms.push(`${match[1] ?? ''}${match[2] ?? ''}`)
+    return terms
+  }
+  let previous: { segment: string; end: number } | undefined
+  for (const piece of segmenter.segment(text)) {
+    const segment = piece.segment
+    if (previous !== undefined) {
+      const gap = text.slice(previous.end, piece.index)
+      const previousTerm = previous.segment.trim()
+      const currentTerm = segment.trim()
+      if (HAN_TERM.test(previousTerm) && LATIN_TERM.test(currentTerm) && /^\s*$/u.test(gap)) {
+        terms.push(`${previousTerm}${currentTerm}`)
+      }
+    }
+    previous = { segment, end: piece.index + segment.length }
+  }
+  return terms
+}
+
+/**
+ * 把被分词器拆开的复合术语合回一个词元。
+ *
+ * @param tokens - 普通分词结果（已小写）。
+ * @param compounds - 小写的复合术语集合。
+ * @returns 合并后的词元列表。
+ * @example
+ * ```ts
+ * mergeCompounds(['维生素', 'c', '酸性'], new Set(['维生素c'])) // => ['维生素c', '酸性']
+ * ```
+ */
+function mergeCompounds(tokens: readonly string[], compounds: ReadonlySet<string>): string[] {
+  if (compounds.size === 0) return [...tokens]
+  const merged: string[] = []
+  let index = 0
+  while (index < tokens.length) {
+    let matched = false
+    // 术语最多跨 4 个词元（`维生素` + `c`、`白细胞` + `介素` + `g`）。
+    for (let size = 4; size >= 2; size -= 1) {
+      if (index + size > tokens.length) continue
+      const candidate = tokens.slice(index, index + size).join('')
+      if (!compounds.has(candidate)) continue
+      merged.push(candidate)
+      index += size
+      matched = true
+      break
+    }
+    if (!matched) {
+      merged.push(tokens[index] ?? '')
+      index += 1
+    }
+  }
+  return merged
+}
+
+/** 判断运行环境是否提供按词分词（自测与报告里用它说明比对方式）。 */
+export function hasWordSegmenter(): boolean {
+  return getSegmenter() !== undefined
+}
+
+/**
+ * 求「陈述的词在来源里连续出现了多长一段」。
+ *
+ * 关键词覆盖率高只说明**词都在**，不代表它们连成了同一句话：来源可能只是各处出现过
+ * 这些词。这里找陈述中被来源**连续**包含的最长词序，用来区分「同义复述」与「拼凑」。
+ *
+ * @param claimTokens - 陈述的词序列（保留顺序与重复）。
+ * @param sourceTokens - 来源的词序列（保留顺序与重复）。
+ * @returns 最长连续片段包含的词数（0 表示一个词都没连上）。
+ * @example
+ * ```ts
+ * import { longestTokenSpan } from './text'
+ * longestTokenSpan(['酸性', '介质', '中'], ['酸性', '介质', '中']) // => 3
+ * longestTokenSpan(['酸性', '介质', '中'], ['酸性', '碱', '介质', '中']) // => 2
+ * ```
+ */
+export function longestTokenSpan(
+  claimTokens: readonly string[],
+  sourceTokens: readonly string[],
+): number {
+  if (claimTokens.length === 0 || sourceTokens.length === 0) return 0
+  const positions = new Map<string, number[]>()
+  sourceTokens.forEach((token, index) => {
+    const bucket = positions.get(token)
+    if (bucket === undefined) positions.set(token, [index])
+    else bucket.push(index)
+  })
+  let best = 0
+  for (let start = 0; start < claimTokens.length; start += 1) {
+    const candidates = positions.get(claimTokens[start] ?? '')
+    if (candidates === undefined) continue
+    for (const position of candidates) {
+      let run = 0
+      while (
+        start + run < claimTokens.length
+        && position + run < sourceTokens.length
+        && claimTokens[start + run] === sourceTokens[position + run]
+      ) {
+        run += 1
+      }
+      if (run > best) best = run
+    }
+  }
+  return best
 }
 
 /**
@@ -230,6 +486,140 @@ export function coverageOf(claim: string, source: string): Coverage {
     shared,
     missing,
     claimTokens: claimTokens.length,
+  }
+}
+
+/**
+ * 归一化后的对照视图：去掉空白、统一全半角与引号、转小写。
+ *
+ * 这里的关键是**不切词**：语义完整性要求把“整段话”当作一个字段来比对，
+ * 一旦按空格切分，`gpt-4 turbo` 与 `gpt-4turbo`、`1 200` 与 `1200`
+ * 就会互相找不到，中文短语更是会被空格和换行撕碎。
+ *
+ * @param input - 任意文本。
+ * @returns `text` 为归一化后的串，`map[i]` 是 `text[i]` 在原文里的下标（UTF-16）。
+ * @example
+ * ```ts
+ * const view = matchView('延迟 1200 ms')
+ * view.text // '延迟1200ms'
+ * ```
+ */
+function matchView(input: string): { text: string; map: number[] } {
+  let text = ''
+  const map: number[] = []
+  let index = 0
+  for (const char of input) {
+    const code = char.codePointAt(0) ?? 0
+    // 全角 ASCII 折回半角；中文引号、破折号统一成 ASCII 版本。
+    let folded = char
+    if (code >= 0xff01 && code <= 0xff5e) folded = String.fromCodePoint(code - 0xfee0)
+    else if (char === '\u3000') folded = ' '
+    else if ('“”„‟'.includes(char)) folded = '"'
+    else if ('‘’'.includes(char)) folded = "'"
+    else if ('–—'.includes(char)) folded = '-'
+    for (const piece of folded.toLowerCase()) {
+      // 空白一律丢弃：这样“1 200 ms”与“1200ms”会被当作同一串。
+      if (/\s/u.test(piece)) continue
+      text += piece
+      // 代理对占两个 UTF-16 单元，两个单元都指回同一个原文下标。
+      for (let unit = 0; unit < piece.length; unit += 1) map.push(index)
+    }
+    index += char.length
+  }
+  return { text, map }
+}
+
+/**
+ * 语义片段的原文匹配结果。
+ */
+export interface QuoteMatch {
+  /** 来源原文里的片段（保留原始大小写与换行）。 */
+  readonly quote: string
+  /** 归一化后命中的字符数（越长说明越“逐字对应”）。 */
+  readonly length: number
+  /** 片段在来源原文中的起始偏移。 */
+  readonly start: number
+  /** 片段在来源原文中的结束偏移（不含）。 */
+  readonly end: number
+}
+
+/**
+ * 在来源里寻找与陈述**逐字对应**的片段（不按空格切词）。
+ *
+ * 做法：把两边都归一化成“去空白、统一宽窄与引号、小写”的长串，
+ * 在来源串上建 16 字 n-gram 索引，再看陈述里是否有同样的 n-gram；
+ * 命中后向两侧扩展成最长公共片段，再映射回原文取原样文本。
+ *
+ * @param claim - 陈述正文（通常是单元的 `prose`）。
+ * @param source - 来源正文。
+ * @param minLength - 认定的最短匹配长度（归一化字符数），默认 8。
+ * @returns 命中时返回原文片段；没有足够长的公共片段时返回 `undefined`。
+ * @example
+ * ```ts
+ * findQuote('该服务 P99 延迟为 1200ms', '压测结论：该服务 P99 延迟为 1200 ms，……')
+ * // => { quote: '该服务 P99 延迟为 1200 ms', length: 18, start: 5, end: 23 }
+ * ```
+ */
+/** 是否属于“词内字符”（字母、数字、汉字），用来避免把词切成两半。 */
+function isWordChar(char: string): boolean {
+  return /[\p{L}\p{N}]/u.test(char)
+}
+
+export function findQuote(claim: string, source: string, minLength = 8): QuoteMatch | undefined {
+  const left = matchView(claim)
+  const right = matchView(source)
+  if (left.text.length < minLength || right.text.length < minLength) return undefined
+
+  // 由长到短试锚点：先 16 字（长片段最可信），不行再降到 12、8。
+  // 不能用固定窗口——陈述里往往夹着“详见附录”这类来源中没有的尾巴，
+  // 公共片段可能只有十几字，窗口定得太大就整条漏掉。
+  const sizes = [16, 12, 8].filter((size) => size >= minLength)
+  if (!sizes.includes(minLength)) sizes.push(minLength)
+
+  let best: { start: number; length: number } | undefined
+  for (const windowSize of sizes) {
+    if (left.text.length < windowSize || right.text.length < windowSize) continue
+    const index = new Map<string, number>()
+    for (let start = 0; start + windowSize <= right.text.length; start += 1) {
+      const gram = right.text.slice(start, start + windowSize)
+      if (!index.has(gram)) index.set(gram, start)
+    }
+    for (let start = 0; start + windowSize <= left.text.length; start += 1) {
+      const found = index.get(left.text.slice(start, start + windowSize))
+      if (found === undefined) continue
+      // 两侧扩展，得到最长公共片段。
+      let offset = 0
+      while (start - offset - 1 >= 0 && found - offset - 1 >= 0
+        && left.text[start - offset - 1] === right.text[found - offset - 1]) offset += 1
+      let tail = 0
+      while (start + windowSize + tail < left.text.length
+        && found + windowSize + tail < right.text.length
+        && left.text[start + windowSize + tail] === right.text[found + windowSize + tail]) tail += 1
+      const length = windowSize + offset + tail
+      if (length >= minLength && (best === undefined || length > best.length)) {
+        best = { start: found - offset, length }
+      }
+    }
+    // 这一档已经找到足够长的片段时不必再降窗口。
+    if (best !== undefined && best.length >= 12) break
+  }
+  if (best === undefined) return undefined
+
+  const first = right.map[best.start]
+  const last = right.map[best.start + best.length - 1]
+  if (first === undefined || last === undefined) return undefined
+  // 归一化会把空白去掉，这里的边界可能落在一个词中间（`延迟为 1` 其实来自 `1500`）。
+  // 显示半截数字会让人误以为来源就是这么写的，所以把结尾退到词边界上。
+  let end = last + 1
+  while (end - 1 > first && isWordChar(source.charAt(end - 1)) && isWordChar(source.charAt(end))) {
+    end -= 1
+  }
+  if (source.slice(first, end).trim().length < minLength) end = last + 1
+  return {
+    quote: source.slice(first, end).trim(),
+    length: best.length,
+    start: first,
+    end,
   }
 }
 
@@ -450,8 +840,8 @@ const QUOTED_NAME = /[“"《]([^”"》]{2,40})[”"》]/g
 /**
  * 抽取需要“必须在来源中出现”的实体锚点。
  *
- * 只收三类高置信锚点（参考 sentinel-proof-mcp 的做法）：
- * 全大写缩写、驼峰专名、引号/书名号内的专名。
+ * 只收四类高置信锚点（参考 sentinel-proof-mcp 的做法）：
+ * 全大写缩写、驼峰专名、引号/书名号内的专名、汉字 + 大写字母组成的术语（`维生素C`、`白细胞介素G`）。
  * 不收普通词组——那属于关键词重叠度的职责。
  *
  * @param text - 陈述句。
@@ -459,8 +849,8 @@ const QUOTED_NAME = /[“"《]([^”"》]{2,40})[”"》]/g
  * @example
  * ```ts
  * import { extractEntities } from './text'
- * extractEntities('BERT 与 CiteLoop 都引用《Attention》')
- * // => ['BERT', 'CiteLoop', 'Attention']
+ * extractEntities('BERT 与 CiteLoop 都引用《Attention》，还用到了维生素C')
+ * // => ['BERT', 'CiteLoop', 'Attention', '维生素C']
  * ```
  */
 export function extractEntities(text: string): string[] {
@@ -483,5 +873,6 @@ export function extractEntities(text: string): string[] {
   for (const match of text.matchAll(ACRONYM)) remember(match[0])
   for (const match of text.matchAll(CAMEL_CASE)) remember(match[0])
   for (const match of text.matchAll(QUOTED_NAME)) remember(match[1] ?? '')
+  for (const term of compoundTerms(text)) remember(term)
   return found
 }

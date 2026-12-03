@@ -13,6 +13,9 @@
  */
 import type { Citation, CitationKind, ClaimUnit, SourceOrigin } from './types.ts'
 import { splitSentences, truncate } from './text.ts'
+import type { Sentence } from './text.ts'
+import { extractLiteralQuotes, parseIdentifiers } from './identifiers.ts'
+import type { CitationIdentifier } from './identifiers.ts'
 
 /**
  * 引用在解析阶段的“待解析键”：说明这处引用应该去哪里找来源。
@@ -41,6 +44,12 @@ export interface ReferenceEntry {
   readonly label: string
   /** 条目里出现的第一条链接；没有则只能靠元数据做实体/关键词比对。 */
   readonly url?: string
+  /** 条目正文原文（不截断）：标识符与原文块都从这里提取。 */
+  readonly text: string
+  /** 条目里附带的原文字符（`>` 引用块、`原文：`/`摘要：` 行）；可直接当来源正文，无需联网。 */
+  readonly literals: readonly string[]
+  /** 条目里出现的引文标识符（DOI / arXiv / PMID / ISBN），可换算成数据库地址。 */
+  readonly identifiers: readonly CitationIdentifier[]
 }
 
 /** `extract()` 的解析结果：正文引用、参考列表、以及两者的分界线。 */
@@ -301,7 +310,11 @@ function findReferenceHeading(text: string): number {
  * @returns 参考条目列表；没有参考列表时返回空数组。
  * @example
  * parseReferenceEntries('参考文献\n[1] Smith J. Attention. 2020. https://example.com/a')
- * // => [{ marker: '1', label: 'Smith J. Attention. 2020. https://example.com/a', url: 'https://example.com/a' }]
+ * // => [{ marker: '1', label: 'Smith J. Attention. 2020. https://example.com/a', url: 'https://example.com/a', … }]
+ * @example
+ * // 条目里带 DOI 与原文块时，两者会被分别抽出来：
+ * parseReferenceEntries('参考文献\n[1] Smith 2020. doi:10.1145/3292500\n> 该服务 P99 延迟为 1200 ms。')
+ * // => [{ identifiers: [{ kind: 'doi', … }], literals: ['该服务 P99 延迟为 1200 ms。'] }]
  */
 export function parseReferenceEntries(text: string, referenceStart = findReferenceHeading(text)): ReferenceEntry[] {
   if (referenceStart < 0) return []
@@ -314,29 +327,57 @@ export function parseReferenceEntries(text: string, referenceStart = findReferen
     seen.add(marker)
     const url = body.match(URL_PATTERN)?.[0]
     const label = truncate(body.replace(/\s+/g, ' ').trim(), 220)
-    entries.push(url === undefined ? { marker, label } : { marker, label, url: trimUrl(url) })
+    entries.push({
+      marker,
+      label,
+      ...(url === undefined ? {} : { url: trimUrl(url) }),
+      text: body.trim(),
+      // 标识符与原文块都从**未截断**的正文里取：DOI 常写在条目末尾，截断会丢掉它。
+      literals: extractLiteralQuotes(body),
+      identifiers: parseIdentifiers(body),
+    })
   }
   const lines = section.split('\n')
+  // 当前正在累积的条目：一条参考文献常跨多行（刊名、DOI、原文引用块各占一行）。
+  let current: { marker: string; body: string } | undefined
+  const flush = (): void => {
+    if (current === undefined) return
+    pushEntry(current.marker, current.body)
+    current = undefined
+  }
   for (const line of lines) {
     const numeric = line.match(/^[ \t]*\[(\d{1,3})\][ \t]*(.+)$/)
     if (numeric !== null) {
-      pushEntry(numeric[1] ?? '', numeric[2] ?? '')
+      flush()
+      current = { marker: numeric[1] ?? '', body: numeric[2] ?? '' }
       continue
     }
     const ordered = line.match(/^[ \t]*(\d{1,3})[.)][ \t]+(\S.+)$/)
     if (ordered !== null) {
-      pushEntry(ordered[1] ?? '', ordered[2] ?? '')
+      flush()
+      current = { marker: ordered[1] ?? '', body: ordered[2] ?? '' }
       continue
     }
     const bullet = line.match(/^[ \t]*[-*•][ \t]+(\S.+)$/)
     if (bullet !== null) {
+      flush()
       const body = bullet[1] ?? ''
       const year = body.match(/\b(19|20)\d{2}\b/)?.[0]
       const author = body.match(/^[A-Z][A-Za-z'’\-]+/)?.[0]
       // 只有“作者 + 年份”齐备的条目才建立作者-年份 marker，否则只保留 URL 用途。
       if (year !== undefined && author !== undefined) pushEntry(`${normalizeAuthor(author)}${year}`, body)
+      continue
+    }
+    // 续行：缩进的行，或原文引用块（`> …`）。空行表示条目结束。
+    if (line.trim() === '') {
+      flush()
+      continue
+    }
+    if (current !== undefined && (/^[ \t]+/u.test(line) || line.trimStart().startsWith('>'))) {
+      current.body += `\n${line}`
     }
   }
+  flush()
   return entries
 }
 
@@ -480,14 +521,69 @@ export function extract(text: string): Extraction {
 }
 
 /**
+ * 判断第 `index` 个句子是否已经“收尾”。
+ *
+ * 为什么要看原文而不是句子本身：`splitSentences` 在切分时就把终止标点吃掉了，
+ * 所以「一句话有没有说完」只能回到原文看句末后面跟的是什么——
+ * 紧跟 `。！？；` 才算说完；句间有空行（段落边界）也算说完。
+ * 单看句子长度或末尾字符都不行：`1200 ms` 结尾的英文半句和完整句长得一样。
+ *
+ * @param text - 草稿全文。
+ * @param sentences - `splitSentences()` 的结果。
+ * @param index - 句子下标。
+ * @returns true 表示这个句子可以独立成为一个待验证单元。
+ * @example
+ * ```ts
+ * // 内部辅助函数（未导出）
+ * isComplete('延迟为\n1200 毫秒。', sentences, 0) // false —— 硬换行切出的前半句
+ * ```
+ */
+function isComplete(text: string, sentences: readonly Sentence[], index: number): boolean {
+  const sentence = sentences[index]
+  if (sentence === undefined) return true
+  const next = text.slice(sentence.end, sentence.end + 1)
+  if (/[。！？!?；;]/u.test(next)) return true
+  const following = sentences[index + 1]
+  if (following === undefined) return true
+  // 句间出现空行：段落边界，即使没有句号也是一段完整的陈述。
+  return /\n[ \t]*\n/u.test(text.slice(sentence.end, following.start))
+}
+
+/**
+ * 向前回溯到一个“完整片段”的起点。
+ *
+ * 只有开头那半句可能是不完整的（上一个片段已经收尾），所以只往前看一句：
+ * 前一句没有收尾，就把它并进来，避免「前半句独立成单元、必然找不到依据」。
+ *
+ * @param text - 草稿全文。
+ * @param sentences - 句子列表。
+ * @param index - 当前句下标。
+ * @returns 片段起始下标。
+ * @example
+ * ```ts
+ * // 内部辅助函数（未导出）
+ * startIndexOf('延迟为\n1200 毫秒。', sentences, 1) // 0
+ * ```
+ */
+function startIndexOf(text: string, sentences: readonly Sentence[], index: number): number {
+  let start = index
+  while (start > 0 && !isComplete(text, sentences, start - 1)) {
+    start -= 1
+  }
+  return start
+}
+
+/**
  * 生成待验证单元。
  *
- * 一句多引用会合并进同一个单元（`keys` 取并集），因此单元数等于“带引用的句子数”，
- * 不会因为一句话引了五篇就炸出五个单元。
+ * 单元 = **语义完整的片段**，而不是“一个句号一段”。原因：
+ * 1. PDF/网页粘进来的硬换行会把一句话切成两半，前半句单独比对必然找不到依据；
+ * 2. 列表项、冒号引出的说明常被排版切开，只查后半句会漏掉真正的主语和结论；
+ * 3. 一条陈述引了多篇来源时，合并成一个单元才能判断“这些来源是否都在支撑它”。
  *
  * @param text - 草稿全文。
  * @param extraction - `extract()` 的结果。
- * @returns 按正文顺序排列的单元；没有引用的句子不会出现。
+ * @returns 按正文顺序排列的单元；没有任何引用的片段不会出现。
  * @example
  * const draft = '准确率提升 12% [1]。\n\n参考文献\n[1] Smith 2020'
  * buildUnits(draft, extract(draft))
@@ -498,6 +594,8 @@ export function buildUnits(text: string, extraction: Extraction): RawUnit[] {
   const usable = extraction.referenceStart >= 0
     ? sentences.filter((sentence) => sentence.start < extraction.referenceStart)
     : sentences
+
+  // 引用先按句子归桶，再按片段并桶：片段的边界由“是否收尾”决定。
   const buckets = new Map<number, Citation[]>()
   for (const citation of extraction.citations) {
     const index = sentenceIndexOf(usable, citation.start)
@@ -506,20 +604,38 @@ export function buildUnits(text: string, extraction: Extraction): RawUnit[] {
     bucket.push(citation)
     buckets.set(index, bucket)
   }
+
   const units: RawUnit[] = []
-  for (const [index, bucket] of [...buckets.entries()].sort((left, right) => left[0] - right[0])) {
-    const sentence = usable[index]
-    if (sentence === undefined) continue
-    const keys = bucket.flatMap((citation) => citationKeys(citation, extraction.references))
-    units.push({
-      id: `u${units.length + 1}`,
-      sentence: sentence.text,
-      prose: stripCitations(sentence.text, bucket, sentence.start),
-      start: sentence.start,
-      end: sentence.end,
-      citations: bucket,
-      keys,
-    })
+  let segmentStart = 0
+  const flush = (endIndex: number): void => {
+    const first = usable[segmentStart]
+    const last = usable[endIndex]
+    if (first !== undefined && last !== undefined) {
+      const citations: Citation[] = []
+      for (let index = segmentStart; index <= endIndex; index += 1) {
+        citations.push(...(buckets.get(index) ?? []))
+      }
+      if (citations.length > 0) {
+        const raw = text.slice(first.start, last.end)
+        const keys = citations.flatMap((citation) => citationKeys(citation, extraction.references))
+        units.push({
+          id: `u${units.length + 1}`,
+          sentence: raw.trim(),
+          prose: stripCitations(raw, citations, first.start).trim(),
+          start: first.start,
+          end: last.end,
+          citations,
+          keys,
+        })
+      }
+    }
+    segmentStart = endIndex + 1
+  }
+
+  for (let index = 0; index < usable.length; index += 1) {
+    // 从片段开头向前看：如果本片段的第一句之前还有没收尾的句子，一并纳入。
+    if (index === segmentStart) segmentStart = startIndexOf(text, usable, segmentStart)
+    if (isComplete(text, usable, index) || index === usable.length - 1) flush(index)
   }
   return units
 }

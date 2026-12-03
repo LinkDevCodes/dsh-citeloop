@@ -153,6 +153,20 @@ export function decide(input: DecideInput): Decision {
   if (report.allSupported) {
     return { kind: 'pass', reason: `全部 ${String(report.stats.supported)} 条陈述均通过确定性校验` }
   }
+  // 没有任何内容层面的问题，只是有单元“这次没法核对”（来源打不开/要登录/只有题录）：
+  // 记为无效检验并标注，**不打回重写**——模型拿不到正文，改写只会变成无依据的猜测。
+  const contentProblems = report.stats.unsupported + report.stats.partial
+  if (contentProblems === 0) {
+    const detail: string[] = []
+    if (report.stats.supported > 0) detail.push(`${String(report.stats.supported)} 条有支撑`)
+    if (report.stats.unreachable > 0) detail.push(`${String(report.stats.unreachable)} 条无法核验`)
+    if (report.stats.skipped > 0) detail.push(`${String(report.stats.skipped)} 条内容过短跳过`)
+    return {
+      kind: 'annotate',
+      reason: `本次为无效检验：${detail.join('、')}。无法核验的部分不判为不通过，也不触发重写`
+        + '（需要可访问的正文才能核对；可按提示补原文、配凭据或换可访问的来源）',
+    }
+  }
   // 限定站点上没有任何可读内容：多半是没登录/没权限/抓不到，
   // 这种情况下重写只会逼模型编造，必须先让人去解决访问条件。
   if (!policySatisfied(report)) {
@@ -207,7 +221,7 @@ export function decide(input: DecideInput): Decision {
   }
   return {
     kind: 'rewrite',
-    reason: `存在 ${String(report.stats.unsupported + report.stats.unreachable)} 条无支撑陈述，退回定点重写`,
+    reason: `存在 ${String(report.stats.unsupported + report.stats.partial)} 条内容层面的失败陈述，退回定点重写`,
     feedback: buildFeedback(report, evidence, config),
   }
 }

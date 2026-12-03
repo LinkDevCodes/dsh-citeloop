@@ -14,6 +14,9 @@ importers:
       '@deepseek-ai/dsh-agent':
         specifier: link:../deepseek-harness/packages/core/agent
         version: link:../deepseek-harness/packages/core/agent
+      '@deepseek-ai/dsh-attachment':
+        specifier: link:../deepseek-harness/packages/attachment/attachment
+        version: link:../deepseek-harness/packages/attachment/attachment
       '@deepseek-ai/dsh-commands':
         specifier: link:../deepseek-harness/packages/interaction/commands
         version: link:../deepseek-harness/packages/interaction/commands
@@ -29,3 +32,9 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: link:../deepseek-harness/vendor/schemastery
         version: link:../deepseek-harness/vendor/schemastery
+      fflate:
+        specifier: link:../deepseek-harness/node_modules/.pnpm/fflate@0.8.2/node_modules/fflate
+        version: link:../deepseek-harness/node_modules/.pnpm/fflate@0.8.2/node_modules/fflate
+      pdfjs-dist:
+        specifier: link:../deepseek-harness/node_modules/.pnpm/pdfjs-dist@6.3.289/node_modules/pdfjs-dist
+        version: link:../deepseek-harness/node_modules/.pnpm/pdfjs-dist@6.3.289/node_modules/pdfjs-dist

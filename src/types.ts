@@ -31,8 +31,9 @@ export type CitationKind = 'numeric' | 'author-year' | 'url' | 'doi' | 'arxiv'
  * - `inline-url`   正文里出现的内联链接
  * - `doi` / `arxiv` DOI、arXiv 标识推导出的规范 URL
  * - `retrieval`    本轮对话中检索类工具（web_search / web_fetch 等）返回的片段
+ * - `lookup`       只有题录时，联网到文献数据库（Crossref 等）补查到的摘要
  */
-export type SourceOrigin = 'reference' | 'inline-url' | 'doi' | 'arxiv' | 'retrieval'
+export type SourceOrigin = 'reference' | 'inline-url' | 'doi' | 'arxiv' | 'retrieval' | 'lookup'
 
 /**
  * 来源可用性。注意：**“取不到”本身就是一个可报告的失败信号**，
@@ -85,6 +86,36 @@ export interface SourceDoc {
   readonly loginUrl?: string
   /** 站点声明的认证方式（来自 `www-authenticate`，如 `bearer` / `basic`）。 */
   readonly authSchemes?: readonly string[]
+  /** 引文标识符的展示名（`DOI 10.1145/…`、`arXiv 2401.01234`），来自参考条目或引用本身。 */
+  readonly identifier?: string
+  /**
+   * 正文的性质：
+   * - `fulltext`：拿到了可核对的内容（抓取的正文、检索片段、条目里附的原文）；
+   * - `metadata`：只有题录（标题/作者/出版物），**不能**当作“来源原文”展示，
+   *   也不能用它去比对数字与专名——那会把「没抓到正文」误报成「内容不实」。
+   */
+  readonly contentKind?: 'fulltext' | 'metadata'
+  /**
+   * 联网补查的出处（只有题录时到文献数据库查到摘要才会有）。
+   *
+   * 报告必须原样展示 `provider` 与 `providerUrl`：读者要能自己点进去核对；
+   * `official` 为 `false` 时还要提示“第三方数据库摘要，可能与原文有出入”。
+   */
+  readonly lookup?: LookupProvenance
+}
+
+/** 联网补查的出处信息。 */
+export interface LookupProvenance {
+  /** 查的是哪个数据库，如 `Crossref`、`arXiv`、`PubMed`。 */
+  readonly provider: string
+  /** 实际请求的接口地址（可点击核对查询过程）。 */
+  readonly providerUrl: string
+  /** 命中的文献页地址（通常是 DOI 链接）。 */
+  readonly recordUrl?: string
+  /** 是否是官方站点/出版方自己的内容；第三方数据库摘要为 `false`。 */
+  readonly official: boolean
+  /** 面向用户的风险提示（非官方时必填）。 */
+  readonly riskNotice?: string
 }
 
 /** 正文中的一处引用标记。 */
@@ -131,9 +162,20 @@ export type FailKind =
   | 'source-forbidden'
   /** 来源不在本轮的允许范围内：用户用 `@站点` 限定了只用某些站点 */
   | 'source-blocked'
+  /** 来源只有题录信息（标题/出版信息），没有正文可核对 */
+  | 'source-metadata-only'
+  /** 来源里虽然有这些词，但它们没有连成一句完整的话（只是零散出现） */
+  | 'phrase-fragmented'
 
-/** 失败严重程度：critical 直接判定“无支撑”，major 判定“部分支撑”，minor 只用于提示。 */
-export type Severity = 'critical' | 'major' | 'minor'
+/**
+ * 失败严重程度。
+ *
+ * - `critical` / `major`：内容层面的问题，会让单元落到「无支撑/部分支撑」，可能触发重写；
+ * - `minor`：只提示；
+ * - `info`：**不是内容问题**——来源打不开、需要登录、只有题录，都属于“这次没法核对”。
+ *   这类单元记为「无效检验」，既不判不通过，也不触发重写：重写只会让模型在没依据的情况下乱改。
+ */
+export type Severity = 'critical' | 'major' | 'minor' | 'info'
 
 /** 一条可回传给模型的结构化失败信号。 */
 export interface Failure {
@@ -179,10 +221,32 @@ export type UnitStatus =
   | 'partial'
   /** 存在 critical/major 级问题，判定“无支撑” */
   | 'unsupported'
-  /** 引用的来源一个都取不到（不是“无支撑”，而是“无法验证”） */
+  /**
+   * 无效检验：来源打不开、需要登录、或只有题录，导致**这次没法核对**。
+   * 这不是“内容不实”，报告里写「无法核验」，不触发重写。
+   */
   | 'unreachable'
   /** 可验证内容太少（短句、纯过渡句），不参与判定 */
   | 'skipped'
+
+/** 从来源正文里截出来的一段原文，用于在报告里“把证据摆出来”。 */
+export interface SourceQuote {
+  /** 来源 id（与 `SourceDoc.id` 对应）。 */
+  readonly sourceId: string
+  /** 来源名称，报告里直接显示。 */
+  readonly label: string
+  /** 来源地址（参考条目可能没有）。 */
+  readonly url?: string
+  /** 来源里的原文片段；没有命中时是来源开头的一段，用于人工复核。 */
+  readonly quote: string
+  /**
+   * 是否与陈述**逐字对应**（归一化后忽略空白/大小写/全半角）。
+   *
+   * 为 `true` 说明这句话在来源里能找到同样的说法，比关键词覆盖率更硬的证据；
+   * 为 `false` 表示没找到连续片段，报告里展示的是最接近的开头片段。
+   */
+  readonly matched: boolean
+}
 
 /** 单个单元的验证结果。 */
 export interface UnitVerdict {
@@ -196,6 +260,8 @@ export interface UnitVerdict {
   readonly coverage: number
   /** 失败时从检索上下文里找到的可用证据（供重写使用），可能为空。 */
   readonly evidence: readonly SourceDoc[]
+  /** 每份可读来源里截出的原文片段（报告里的“来源原文”一栏），可能为空。 */
+  readonly quotes: readonly SourceQuote[]
 }
 
 /** 整篇草稿的统计量。 */

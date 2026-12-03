@@ -68,3 +68,29 @@ export function lastUserDirectives(messages: readonly Message[]): readonly strin
   }
   return []
 }
+
+/**
+ * 判断最新一条用户消息是不是 CiteLoop 自己注入的。
+ *
+ * 斜杠命令要让用户**在对话里看到结果**，做法是把结果作为一条 user 消息交给模型，
+ * 由模型原样复述（见 `delivery.ts`）。这类回合的正文就是校验报告本身：
+ * 里面的引用标记、来源地址与“缺少支撑”字样都不是模型在陈述事实，
+ * 再拿去跑一遍校验只会得到无意义的失败与 steered 重写，所以钩子要跳过这类回合。
+ *
+ * @param messages - 会话的有效历史，通常来自 `agent.session.deriveMessages()`。
+ * @returns 最新一条 user 消息来自 CiteLoop 时返回 `true`。
+ * @example
+ * // 用户刚执行过 /citeloop-report，插件把报告交给了模型
+ * isDeliveryTurn(agent.session.deriveMessages()) // true
+ * @example
+ * // 用户自己在提问
+ * isDeliveryTurn(agent.session.deriveMessages()) // false
+ */
+export function isDeliveryTurn(messages: readonly Message[]): boolean {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message === undefined || message.role !== 'user') continue
+    return message.source.kind === 'citeloop'
+  }
+  return false
+}

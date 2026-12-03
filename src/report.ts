@@ -21,7 +21,7 @@
 import type { FailKind, SourceDoc, UnitStatus, UnitVerdict, VerificationReport } from './types.ts'
 import { describeFailure } from './feedback.ts'
 import { describePolicy } from './policy.ts'
-import { truncate } from './text.ts'
+import { collapseWhitespace, truncate } from './text.ts'
 
 /** 报告默认标题。 */
 const DEFAULT_TITLE = 'CiteLoop 引用校验报告'
@@ -109,6 +109,14 @@ const FAILURE_GUIDE: Readonly<Record<FailKind, FailureGuide>> = {
     meaning: '引用的来源不在本轮允许的站点范围内（用户用 `@站点` 或 `/citeloop-source` 限定了来源）。',
     fix: '改引允许站点上的材料；若允许站点需要登录，先解决访问权限，不要改用其它站点顶替。',
   },
+  'source-metadata-only': {
+    meaning: '参考条目里只有题录（标题、作者、出版信息），没有正文，因此无法核对具体内容。',
+    fix: '把原文贴在该条目下面（`> 原文` 或 `原文：…`），或补上可访问的地址/DOI；只有标题不能作为依据。',
+  },
+  'phrase-fragmented': {
+    meaning: '来源里确实出现过这些词，但它们没有连成一句完整的话，属于把零散词语拼成了陈述。',
+    fix: '改写为来源中真实出现的完整说法，或换一条真正包含该结论的来源。',
+  },
 }
 
 /**
@@ -117,7 +125,7 @@ const FAILURE_GUIDE: Readonly<Record<FailKind, FailureGuide>> = {
  * @param status - 单元结论。
  * @returns 中文短语，例如 `partial` → `部分支撑`。
  * @example
- * unitStatusLabel('unreachable') // '来源不可达'
+ * unitStatusLabel('unreachable') // '无法核验'
  */
 function unitStatusLabel(status: UnitStatus): string {
   switch (status) {
@@ -128,7 +136,7 @@ function unitStatusLabel(status: UnitStatus): string {
     case 'unsupported':
       return '无支撑'
     case 'unreachable':
-      return '来源不可达'
+      return '无法核验'
     case 'skipped':
       return '已跳过'
   }
@@ -151,7 +159,7 @@ function unitStatusDetail(status: UnitStatus): string {
     case 'unsupported':
       return '至少一项检查未通过，需要人工修改'
     case 'unreachable':
-      return '引用的来源全部无法访问，无法核对'
+      return '来源打不开、需登录，或只有题录，本次无法核对（记为无效检验）'
     case 'skipped':
       return '内容过短，未参与判定'
   }
@@ -200,7 +208,37 @@ function originLabel(origin: SourceDoc['origin']): string {
       return 'arXiv'
     case 'retrieval':
       return '检索工具结果'
+    case 'lookup':
+      return '文献数据库补查'
   }
+}
+
+/**
+ * 补查出来的来源 → 一行出处说明（含风险提示）。
+ *
+ * 需求明确要求：补查结果必须写清“到底在哪里查到的”，
+ * 且不是官方原文时要给内容风险提示。因此这里不用概括性措辞，
+ * 而是把数据库名、接口地址、命中记录地址逐项写出来。
+ *
+ * @param doc - 来源文档（可能带 `lookup` 溯源信息）。
+ * @returns 一句话出处说明；没有补查信息时返回空串。
+ * @example
+ * lookupNote(doc) // '来自 Crossref 的摘要（第三方，非出版方原文）· 记录：https://doi.org/10.1000/x'
+ * lookupNote(doc) // '已尝试 Crossref 查询，但没有取到可用正文'
+ */
+function lookupNote(doc: SourceDoc): string {
+  const lookup = doc.lookup
+  if (lookup === undefined) return ''
+  const parts: string[] = []
+  if (doc.contentKind === 'fulltext') {
+    parts.push(`来自 ${lookup.provider} 的摘要${lookup.official ? '' : '（第三方，非出版方原文）'}`)
+    if (lookup.recordUrl !== undefined) parts.push(`记录：${lookup.recordUrl}`)
+  } else {
+    parts.push(`已尝试 ${lookup.provider} 查询，但没有取到可用正文`)
+  }
+  parts.push(`查询地址：${lookup.providerUrl}`)
+  if (lookup.riskNotice !== undefined) parts.push(lookup.riskNotice)
+  return parts.join(' · ')
 }
 
 /**
@@ -388,12 +426,25 @@ function renderSummary(report: VerificationReport): string {
 
   if (report.allSupported) {
     lines.push(`校验结果为**通过**：${String(stats.units)} 条陈述的引用、数字与专有名词均可在来源中找到，无需修改。`)
+  } else if (stats.unsupported + stats.partial === 0) {
+    // 只有“没法核对”的单元：这不是“写错了”，而是“这次核不了”。
+    // 需求明确要求判为无效检验，避免白白触发一次重写。
+    const detail: string[] = []
+    if (stats.supported > 0) detail.push(`${String(stats.supported)} 条有来源支撑`)
+    if (stats.unreachable > 0) detail.push(`${String(stats.unreachable)} 条无法核验`)
+    if (stats.skipped > 0) detail.push(`${String(stats.skipped)} 条因内容过短被跳过`)
+    lines.push(`校验结果为**无效检验**：${detail.join('，')}。`)
+    lines.push('')
+    lines.push('无法核验的部分**不判为不通过**：来源打不开、需要登录，或只有题录没有正文，'
+      + '这属于“缺少可核对的材料”，不是“陈述与来源不符”，因此不会触发重写。')
+    lines.push('')
+    lines.push(`下一步建议：${nextStep(report)}`)
   } else {
     const detail: string[] = []
     if (stats.supported > 0) detail.push(`${String(stats.supported)} 条有来源支撑`)
     if (stats.partial > 0) detail.push(`${String(stats.partial)} 条部分支撑`)
     if (stats.unsupported > 0) detail.push(`${String(stats.unsupported)} 条缺少支撑`)
-    if (stats.unreachable > 0) detail.push(`${String(stats.unreachable)} 条的来源无法访问`)
+    if (stats.unreachable > 0) detail.push(`${String(stats.unreachable)} 条的来源无法核验`)
     if (stats.skipped > 0) detail.push(`${String(stats.skipped)} 条因内容过短被跳过`)
     lines.push(`校验结果为**未通过**：${detail.join('，')}。`)
     lines.push('')
@@ -427,7 +478,8 @@ function nextStep(report: VerificationReport): string {
   const { stats } = report
   const contentProblems = stats.unsupported + stats.partial
   if (contentProblems === 0 && stats.unreachable > 0) {
-    return '问题集中在来源可访问性：请更换或补齐可访问的来源后重新校验。'
+    return '问题不在文字本身，而在“没有可核对的正文”：可以给来源补上原文块、为需要登录的站点配置凭据，'
+      + '或把题录换成可访问的在线版本，然后重新校验。'
   }
   if (contentProblems > 0 && stats.unreachable > 0) {
     return '请先按第五节逐条修改与来源不符的内容，再补齐或更换无法访问的来源，然后重新校验。'
@@ -498,7 +550,7 @@ function renderMetrics(report: VerificationReport): string {
     `| 有支撑 | ${String(stats.supported)} | 引用、数字与专有名词均核对通过 |`,
     `| 部分支撑 | ${String(stats.partial)} | 存在未通过的检查项，但来源本身可读 |`,
     `| 缺少支撑 | ${String(stats.unsupported)} | 存在未通过的检查项，需要人工修改 |`,
-    `| 来源不可达 | ${String(stats.unreachable)} | 引用的来源全部无法访问 |`,
+    `| 来源不可达 | ${String(stats.unreachable)} | 来源打不开、需登录，或只有题录没有正文：本次无法核对，记为无效检验 |`,
     `| 已跳过 | ${String(stats.skipped)} | 词元数过少，不参与判定 |`,
     `| 引用条数 | ${String(stats.citations)} | 正文中识别到的引用标记总数 |`,
     `| 已解析来源的引用 | ${String(stats.resolvedCitations)} | 找到来源条目（可抓取，或来自参考资料列表）的引用数 |`,
@@ -517,9 +569,9 @@ function renderMetrics(report: VerificationReport): string {
  * @returns Markdown 表格（含 `## 四、逐条陈述校验结果` 标题）。
  * @example
  * renderUnits(report)
- * // | 序号 | 结论 | 关键词覆盖率 | 引用 | 主要问题 |
- * // | --- | --- | --- | --- | --- |
- * // | 1（u1） | 有支撑 | 100% | `[1]` | 无 |
+ * // | 序号 | 结论 | 关键词覆盖率 | 引用 | 来源原文 | 主要问题 |
+ * // | --- | --- | --- | --- | --- | --- |
+ * // | 1（u1） | 有支撑 | 100% | `[1]` | 该服务 P99 为 1200 ms | 无 |
  */
 function renderUnits(report: VerificationReport): string {
   const lines: string[] = [
@@ -530,8 +582,8 @@ function renderUnits(report: VerificationReport): string {
     lines.push('没有参与判定的陈述。')
     return lines.join('\n')
   }
-  lines.push('| 序号 | 结论 | 关键词覆盖率 | 引用 | 主要问题 |')
-  lines.push('| --- | --- | --- | --- | --- |')
+  lines.push('| 序号 | 结论 | 关键词覆盖率 | 引用 | 来源原文 | 主要问题 |')
+  lines.push('| --- | --- | --- | --- | --- | --- |')
   report.units.forEach((verdict, index) => {
     // 来源不可达 / 已跳过时，覆盖率没有意义（前者没抓到正文，后者没参与判定），用破折号占位。
     const coverage = verdict.status === 'unreachable' || verdict.status === 'skipped'
@@ -539,10 +591,30 @@ function renderUnits(report: VerificationReport): string {
       : `${(verdict.coverage * 100).toFixed(0)}%`
     lines.push(
       `| ${String(index + 1)}（${verdict.unit.id}） | ${unitStatusLabel(verdict.status)} `
-      + `| ${coverage} | ${citationText(verdict)} | ${escapeCell(failureSummary(verdict))} |`,
+      + `| ${coverage} | ${citationText(verdict)} | ${escapeCell(quoteCell(verdict))} `
+      + `| ${escapeCell(failureSummary(verdict))} |`,
     )
   })
   return lines.join('\n')
+}
+
+/**
+ * 把“来源原文”压缩成一个表格单元格。
+ *
+ * 逐字命中的片段直接引用；没命中时展示来源开头一段并标注“未匹配”，
+ * 让读者一眼能分清“来源确实这么写”和“来源里找不到这句”。
+ *
+ * @param verdict - 单元结论。
+ * @returns 单元格文本（已做 `|` 与换行转义前的原文），没有可读来源时返回 `—`。
+ * @example
+ * quoteCell(verdict) // '该服务 P99 为 1200 ms'
+ * quoteCell(verdict) // '来源开头：压测报告……（未匹配）'
+ */
+function quoteCell(verdict: UnitVerdict): string {
+  const quote = verdict.quotes[0]
+  if (quote === undefined) return '—'
+  const text = truncate(quote.quote, 120)
+  return quote.matched ? text : `未匹配 · ${text}`
 }
 
 /**
@@ -607,22 +679,64 @@ function renderProblems(report: VerificationReport, threshold: number): string {
       })
       lines.push('')
     }
+    if (verdict.quotes.length > 0) {
+      lines.push('**来源原文（查询到的内容）**')
+      lines.push('')
+      for (const quote of verdict.quotes) {
+        const tag = quote.matched
+          ? '与陈述逐字对应'
+          : '未找到与陈述逐字对应的片段，以下为来源开头部分'
+        lines.push(`- ${quote.label}（${tag}）`)
+        lines.push('')
+        lines.push(`  > ${truncate(quote.quote, 500).replace(/\n/gu, '\n  > ')}`)
+        lines.push('')
+      }
+    } else {
+      // 没有正文时不要拿标题冒充原文——这正是“来源原文只有书名”的根因。
+      const metadata = verdict.unit.sources.filter(
+        (doc) => doc.status === 'available' && doc.contentKind === 'metadata',
+      )
+      if (metadata.length > 0) {
+        lines.push('**来源原文（查询到的内容）**')
+        lines.push('')
+        for (const doc of metadata) {
+          const link = doc.url === undefined ? '' : `，可访问地址：${doc.url}`
+          lines.push(`- ${doc.label}：**仅有题录，没有正文**，本次无法核对具体内容${link}`)
+          const lookup = lookupNote(doc)
+          if (lookup !== '') lines.push(`  - ${lookup}`)
+        }
+        lines.push('')
+      }
+    }
     if (verdict.unit.sources.length > 0) {
       lines.push('**引用来源**')
       lines.push('')
       for (const doc of verdict.unit.sources) {
         const error = doc.error === undefined ? '' : `，原因：${doc.error}`
+        const ident = doc.identifier === undefined ? '' : `，标识：${doc.identifier}`
+        const nature = doc.contentKind === 'metadata' ? '，仅有题录' : ''
         lines.push(`- ${sourceTitle(doc)}：${sourceStatusLabel(doc.status)}`
-          + `，获取方式为${originLabel(doc.origin)}${error}`)
+          + `，获取方式为${originLabel(doc.origin)}${nature}${ident}${error}`)
+        // 补查来源必须写清出处：读者要能自己点开核对，并知道它不是出版方原文。
+        const lookup = lookupNote(doc)
+        if (lookup !== '') lines.push(`  - ${lookup}`)
       }
       lines.push('')
     }
     if (verdict.evidence.length > 0) {
-      lines.push('**检索期间可用的材料**')
+      lines.push('**检索期间可用的材料（可用于改写该句）**')
       lines.push('')
       for (const doc of verdict.evidence) {
-        lines.push(`- ${sourceTitle(doc)}：可作为改写该句的依据`)
+        const snippet = truncate(collapseWhitespace(doc.text), 200)
+        lines.push(`- ${sourceTitle(doc)}`)
+        lines.push('')
+        lines.push(`  > ${snippet.replace(/\n/gu, '\n  > ')}`)
+        lines.push('')
       }
+    } else {
+      lines.push('**检索期间可用的材料（可用于改写该句）**')
+      lines.push('')
+      lines.push('本轮没有拿到可用的正文——只有题录或抓取失败，因此无法据此改写。')
       lines.push('')
     }
   }
@@ -674,9 +788,22 @@ function renderSources(report: VerificationReport, ordinal: string): string {
   lines.push('| --- | --- | --- | --- | --- |')
   for (const doc of sources) {
     const url = doc.url === undefined ? '无' : escapeCell(doc.url)
-    const note = doc.status === 'available'
-      ? `正文 ${String(doc.text.length)} 字`
-      : (doc.error ?? '无')
+    // 标识符（DOI / arXiv / PMID / ISBN）单独写出来：即使抓取失败，
+    // 读者也能按地址自己去数据库里核对原文——这正是“按引文编码检索”之外的那条路。
+    const ident = doc.identifier === undefined ? '' : `标识 ${doc.identifier}；`
+    // 题录来源的 text 其实是标题（metadataSource 用标签兜底），
+    // 写成“正文 44 字”会让人以为读到了内容，这里单独标出来。
+    const metadataOnly = doc.contentKind === 'metadata'
+    const lookup = doc.lookup === undefined
+      ? ''
+      : doc.contentKind === 'fulltext'
+        ? `；补查自 ${doc.lookup.provider}（第三方摘要，记录 ${doc.lookup.recordUrl ?? doc.lookup.providerUrl}）`
+        : `；已尝试 ${doc.lookup.provider} 补查，未取到摘要`
+    const note = doc.status !== 'available'
+      ? `${ident}${doc.error ?? '无'}${doc.url === undefined ? '' : '；原文未取到，可按地址人工核对'}`
+      : metadataOnly
+        ? `${ident}仅有题录，没有正文${lookup}`
+        : `${ident}正文 ${String(doc.text.length)} 字${lookup}`
     lines.push(`| ${escapeCell(doc.label)} | ${sourceStatusLabel(doc.status)} `
       + `| ${originLabel(doc.origin)} | ${url} | ${escapeCell(note)} |`)
   }
@@ -706,8 +833,11 @@ function renderRules(ordinal: string): string {
     '| --- | --- | --- |',
     '| 来源可用性 | 抓取引用地址并读取正文 | 打不开或没有正文的来源不会被当作“已核实” |',
     '| 数字校验 | 草稿中的数字必须能在来源正文中找到 | 记错数字、或来源没有该数据，都会判定为未通过 |',
-    '| 专有名词校验 | 英文缩写、驼峰名称、引号内名称必须出现在来源中 | 防止出现来源里根本没有的产品名、模型名、数据集名 |',
-    '| 关键词覆盖率 | 草稿句与来源正文的关键词重合比例 | 比例过低说明引用来源可能与该句主题无关；阈值默认 0.35，可在配置中调整 |',
+    '| 专有名词校验 | 英文缩写、驼峰名称、引号内名称、汉字+字母的术语（`维生素C`）必须出现在来源中 | 防止出现来源里根本没有的产品名、模型名、数据集名 |',
+    '| 关键词覆盖率 | 草稿句与来源正文的关键词重合比例（按词切分，不是按字） | 比例过低说明引用来源可能与该句主题无关；阈值默认 0.35，可在配置中调整 |',
+    '| 语句完整性 | 陈述里的词要在来源中**连续**出现（或找到逐字对应的原文片段） | 只靠“这些词都出现过”会放过拼凑：来源讲 A，陈述把词拆开重组 |',
+    '| 原文可得性 | 只有题录（标题、出版信息）的来源不能作为依据 | 需要在条目里贴原文，或给出可访问的地址 / DOI |',
+    '| 联网补查 | 只有题录时，向 Crossref / arXiv 查询摘要 | 查到的内容会注明数据库与查询地址；第三方摘要非出版方原文，报告中附风险提示 |',
     '| 引用指向性 | 作者-年份引用要求来源中出现该作者 | 防止引用错位到无关文献 |',
     '| 来源范围 | 引用地址的主机必须落在允许的站点内 | 用户用 `@站点`、`/citeloop-source` 或配置 `allowedSources` 限定来源时生效；范围外的来源不会被当作依据 |',
     '',
@@ -716,9 +846,10 @@ function renderRules(ordinal: string): string {
     '- **有支撑**：引用、数字与专有名词均在来源中找到。',
     '- **部分支撑**：来源可读，但至少一项检查未通过。',
     '- **缺少支撑**：至少一项检查未通过，需要人工修改。',
-    '- **来源不可达**：引用的来源全部无法访问，无法核对。',
+    '- **来源不可达**：引用的来源打不开、需要登录，或只有题录没有正文——这属于「无效检验」，需要补充可核对的材料后重来。',
     '- **已跳过**：句子过短，不足以判定，不计入失败。',
-    '- 来源需要登录或权限、或不在允许范围内时，同样判为「缺少支撑」，并单独标出原因。',
+    '- **无效检验**：没有任何「与来源不符」的问题，只是这次缺少可核对的正文；报告会判为无效检验，**不触发重写**。',
+    '- 来源需要登录或权限、或不在允许范围内时，不再判「缺少支撑」，而是记为无效检验并单独标出原因。',
     '- 需要登录的来源会在报告里附一张「登录凭据采集表」，按其中的三种方式之一提供凭据即可。',
     '',
     '### 失败类型',

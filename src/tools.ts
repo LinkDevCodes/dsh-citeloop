@@ -10,13 +10,17 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ResolvedConfig } from './config.ts'
 import { CREDENTIAL_SECTION_TITLE, credentialSection } from './loginform.ts'
 import { formatMs, logDebug, logStage, logVerdicts } from './log.ts'
-import { formatReport, summarizeReport, verifyText } from './pipeline.ts'
+import { conclusionOf, formatReport, summarizeReport, verifyText } from './pipeline.ts'
 
 /** 工具输出结构：一句话摘要 + 逐单元明细 + 结论。 */
 interface CheckOutput {
   readonly summary: string
   readonly details: string
-  readonly verdict: 'pass' | 'needs-rewrite'
+  /**
+   * 结论三分：`pass` 全部有支撑；`needs-rewrite` 存在内容层面的失败（该改）；
+   * `unverified` 本次没有可核对的正文（来源打不开/需登录/只有题录），属无效检验，不要重写。
+   */
+  readonly verdict: 'pass' | 'needs-rewrite' | 'unverified'
 }
 
 /**
@@ -74,7 +78,8 @@ export function registerCiteLoopTools(ctx: Context, config: ResolvedConfig): voi
      *
      * @param args - 工具参数，只有 `text`（待校验草稿，可含末尾的参考资料列表）。
      * @returns `summary` 一行统计、`details` 逐失败单元明细、`verdict` 为
-     *   `'pass'`（全部单元达标）或 `'needs-rewrite'`（存在无支撑/部分支撑单元）。
+     *   `'pass'`（全部单元达标）、`'needs-rewrite'`（存在无支撑/部分支撑单元）
+     *   或 `'unverified'`（本次没有可核对的正文，属无效检验，不要据此重写）。
      * @example
      * const { verdict, details } = await run('citeloop_check', { text: draft })
      */
@@ -91,10 +96,11 @@ export function registerCiteLoopTools(ctx: Context, config: ResolvedConfig): voi
       const details = forms.length === 0
         ? formatReport(result.report)
         : [formatReport(result.report), '', `## ${CREDENTIAL_SECTION_TITLE}`, '', forms].join('\n')
+      const conclusion = conclusionOf(result.report)
       const output: CheckOutput = {
         summary: summarizeReport(result.report),
         details,
-        verdict: result.report.allSupported ? 'pass' : 'needs-rewrite',
+        verdict: conclusion === 'pass' ? 'pass' : conclusion === 'fail' ? 'needs-rewrite' : 'unverified',
       }
       logDebug(`citeloop_check 结论 ${output.verdict}（耗时 ${formatMs(Date.now() - started)}）`)
       return output

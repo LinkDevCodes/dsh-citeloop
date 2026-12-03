@@ -50,12 +50,12 @@ import { EvidenceRegistry, evidenceFromTool } from './sources.ts'
 import { TurnState } from './state.ts'
 import type { SessionState } from './state.ts'
 import { registerCiteLoopCommand } from './command.ts'
-import { lastAssistantText, lastUserDirectives } from './messages.ts'
+import { lastAssistantText, isDeliveryTurn, lastUserDirectives } from './messages.ts'
 import { registerCiteLoopTools } from './tools.ts'
 import { failureTokens, failingVerdicts } from './verify.ts'
 import { describePolicy, hostOf, isHostAllowed, mergePolicies } from './policy.ts'
 import type { AbortCause, SourceDoc, SourcePolicy } from './types.ts'
-import { VERSION } from './version.ts'
+import { AUTHOR, VERSION } from './version.ts'
 
 // 把 CiteLoop 注入的消息来源注册进类型系统。
 // 没有这段 `declare module`，`{ kind: 'citeloop' }` 不是合法的 `MessageSource`
@@ -74,6 +74,9 @@ export { Config } from './config.ts'
 
 /** 版本号（严格 SemVer 2.0.0），与 `package.json` 的 `version` 保持一致。 */
 export { VERSION } from './version.ts'
+
+/** 作者（`Link`），与 `package.json` 的 `author` 保持一致。 */
+export { AUTHOR } from './version.ts'
 
 /** 依赖的服务：没有 tools 服务就不激活，避免 `ctx.tools` 为 undefined。 */
 export const inject = ['tools']
@@ -120,12 +123,15 @@ export function apply(ctx: Context, config: CiteLoopConfig): void {
   // 独立可调用的校验工具（用户/模型都可以主动跑一次，便于排查与回归）。
   registerCiteLoopTools(ctx, options)
 
-  // 用户入口：输入框里的 `/citeloop`（简版结论）与 `/citeloop-report`（Markdown 报告）。
+  // 用户入口：输入框里的 `/citeloop`（简版结论）与 `/citeloop-report`（Markdown 报告），
+  // 以及 `/citeloop-source` 与 `/citeloop-login`；前两条还能直接挂文本文件。
   // `commands` 是可选依赖：没有命令层的组合（比如只跑 headless）照样能校验，
   // 所以用 ctx.inject 等它就绪，而不是写进 `inject` 数组——
   // 写进去的话，缺这个服务的部署里整个插件会一直停在 PENDING。
   ctx.inject(['commands'], (scope) => {
-    registerCiteLoopCommand(scope.commands, options, turns)
+    // `attachments` 同样是可选服务：没有它的部署里，挂上的文件会逐条提示“无法读取”，
+    // 命令本身仍然可用（所以这里用 `ctx.get()` 取，而不是要求它必须存在）。
+    registerCiteLoopCommand(scope.commands, options, turns, ctx.get('attachments'))
   })
 
   // ---- 证据旁路：检索类工具的结果留一份，供“检索不足 vs 生成不忠实”的判断 --------
@@ -166,7 +172,7 @@ export function apply(ctx: Context, config: CiteLoopConfig): void {
   // 装配日志：这行是“插件到底有没有被 --patch 装上”的唯一可见证据。
   // `plugin-loaded` 这个英文标记同时被 dshRunner.py 识别，用来打印成功横幅。
   logReady(
-    `CiteLoop v${VERSION} · mode=${options.mode} · 覆盖率阈值=${options.coverageThreshold.toFixed(2)} · `
+    `CiteLoop v${VERSION}（作者 ${AUTHOR}） · mode=${options.mode} · 覆盖率阈值=${options.coverageThreshold.toFixed(2)} · `
     + `最多重写=${String(options.maxAttempts)} 次 · 工具=citeloop_check · `
     + `命令=/citeloop, /citeloop-report, /citeloop-source, /citeloop-login · `
     + `来源范围=${describePolicy({ domains: options.allowedSources })} · `
@@ -222,7 +228,16 @@ async function checkBeforeStopping(
     return
   }
 
-  const draft = lastAssistantText(agent.session.deriveMessages())
+  const messages = agent.session.deriveMessages()
+  // 这一轮是“命令结果的呈现回合”：正文就是校验报告本身，里面的引用标记、
+  // 来源地址与「缺少支撑」字样都不是模型在陈述事实，再校验只会得到
+  // 一堆无意义的失败并把报告打回重写。交给用户看完即止。
+  if (isDeliveryTurn(messages)) {
+    logDebug(`turn=${String(turn)} 本轮是命令结果呈现，跳过校验`)
+    return
+  }
+
+  const draft = lastAssistantText(messages)
   // 空草稿（例如只有工具调用没有正文）无需校验。
   if (draft.trim().length === 0) {
     logDebug(`turn=${String(turn)} 本轮无正文草稿，跳过校验`)

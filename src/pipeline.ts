@@ -14,6 +14,7 @@ import { fetchSource, resolveUnits } from './sources.ts'
 import { describeFailure } from './feedback.ts'
 import { verifyDraft } from './verify.ts'
 import { describePolicy } from './policy.ts'
+import type { LookupFetch } from './lookup.ts'
 import { truncate } from './text.ts'
 
 /**
@@ -68,6 +69,7 @@ export interface PipelineResult {
  * @param fetchImpl - 可选的抓取实现；离线测试时替换它即可避免真实网络请求。
  * @param onStage - 可选的阶段回调，用于把每层的耗时/计数打到控制台。
  * @param policy - 本轮的来源范围；非空时范围外的地址不会被请求，结果里会记为 `blocked`。
+ * @param lookupImpl - 可选的文献数据库补查实现；离线测试用它避免真实请求。
  * @returns 验证报告与草稿中的引用标记总数。
  * @example
  * const { report, citations } = await verifyText(draft, config, undefined, (stage) => {
@@ -81,6 +83,7 @@ export async function verifyText(
   fetchImpl?: FetchImpl,
   onStage?: StageListener,
   policy: SourcePolicy = { domains: [] },
+  lookupImpl?: LookupFetch,
 ): Promise<PipelineResult> {
   let started = Date.now()
   const extraction = extract(text)
@@ -96,7 +99,7 @@ export async function verifyText(
   })
 
   started = Date.now()
-  const units = await resolveUnits(rawUnits, extraction.references, config, fetchImpl ?? fetchSource, policy)
+  const units = await resolveUnits(rawUnits, extraction.references, config, fetchImpl ?? fetchSource, policy, lookupImpl)
   // 不可达来源要单独计数：它是“检索不足”与“生成不忠实”的分界证据。
   // 需要登录（forbidden）与被范围拦下（blocked）同样单独计数，
   // 它们的处理动作都不是“重写句子”。
@@ -134,6 +137,27 @@ export async function verifyText(
     },
   })
   return { report, citations: extraction.citations.length }
+}
+
+/**
+ * 把报告归成三种结论：通过 / 未通过 / 无效检验。
+ *
+ * 关键区分：**“核不了”不等于“写错了”**。
+ * 来源打不开、需要登录、只有题录——这些都没有任何“与来源不符”的证据，
+ * 若判成未通过就会白白触发一次重写（用户明确要求避免这种情况）。
+ *
+ * @param report - 验证报告。
+ * @returns `'pass'`（全部有支撑）、`'fail'`（存在内容层面的失败）、
+ *   `'unverified'`（没有内容问题，只是这次没有可核对的正文）。
+ * @example
+ * ```ts
+ * conclusionOf(report) // 'unverified' —— 3 条里 1 条有支撑、2 条来源打不开
+ * ```
+ */
+export function conclusionOf(report: VerificationReport): 'pass' | 'fail' | 'unverified' {
+  if (report.allSupported) return 'pass'
+  const contentProblems = report.stats.unsupported + report.stats.partial
+  return contentProblems === 0 ? 'unverified' : 'fail'
 }
 
 /**

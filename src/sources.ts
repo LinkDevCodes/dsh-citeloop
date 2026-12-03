@@ -24,6 +24,8 @@ import { blocksToText, collapseWhitespace, looksLikeHtml, stripHtml, truncate } 
 import { credentialFor } from './auth.ts'
 import { credentialPath } from './store.ts'
 import { describePolicy, hostOf, isHostAllowed } from './policy.ts'
+import { describeLookup, lookupMetadata } from './lookup.ts'
+import type { LookupFetch } from './lookup.ts'
 
 /** 抓取单条 URL 的默认 UA。有些站点会对无 UA 请求直接返回 403。 */
 const USER_AGENT = 'CiteLoop/0.1 (citation verifier)'
@@ -150,6 +152,7 @@ export function evidenceFromTool(name: string, args: unknown, content: readonly 
     origin: 'retrieval',
     retrievedAt: Date.now(),
     status: 'available',
+    contentKind: 'fulltext',
   }
 }
 
@@ -250,7 +253,7 @@ export async function fetchSource(
     if (text.length < 20) {
       return { ...base, text, status: 'empty', error: '正文过短或为空' }
     }
-    return { ...base, text, status: 'available' }
+    return { ...base, text, status: 'available', contentKind: 'fulltext' }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return { ...base, text: '', status: 'unreachable', error: message }
@@ -311,26 +314,39 @@ function looksLikeLoginWall(text: string): boolean {
 }
 
 /**
- * 由参考条目生成“只有元数据”的来源：无链接时用它做实体/关键词检查。
+ * 由参考条目生成“离线可用”的来源：原文块优先，其次条目元数据。
  *
  * 不算失败：L3 会把它当 `available` 用，只是数字锚定会降级为 minor——
  * 因为条目本身的作者年份往往就写在正文里，能支撑一部分判定。
  *
  * @param entry - 参考列表里的一条。
- * @returns 以 `ref:<marker>` 为 id、正文即条目文本的来源文档。
+ * @returns 以 `ref:<marker>` 为 id 的来源文档；带 URL 与标识符，方便报告里给出地址。
  * @example
- * metadataSource({ marker: '1', label: 'Smith 2020. Attention.' })
+ * metadataSource({ marker: '1', label: 'Smith 2020. Attention.', literals: [], identifiers: [], … })
  * // => { id: 'ref:1', text: 'Smith 2020. Attention.', status: 'available' }
+ * @example
+ * // 条目里附了原文块时，直接用原文当正文（不需要联网）：
+ * metadataSource({ marker: '1', label: 'Smith 2020', literals: ['该服务 P99 延迟为 1200 ms。'], … })
+ * // => { text: '该服务 P99 延迟为 1200 ms。' }
  */
 function metadataSource(entry: ReferenceEntry): SourceDoc {
+  const identifier = entry.identifiers[0]
+  const literal = entry.literals.join('\n\n')
+  // 原文块 > 条目文本：前者是用户/导出工具给出的原文字符，能逐字比对。
+  const hasLiteral = literal !== ''
+  const text = hasLiteral ? literal : entry.label
+  const url = entry.url ?? identifier?.url
   return {
     id: `ref:${entry.marker}`,
     label: entry.label,
-    ...(entry.url === undefined ? {} : { url: entry.url }),
-    text: entry.label,
+    ...(url === undefined ? {} : { url }),
+    ...(identifier === undefined ? {} : { identifier: identifier.label }),
+    text,
     origin: 'reference',
     retrievedAt: Date.now(),
     status: 'available',
+    // 没有原文块时这里只有题录：报告里必须写成“仅有题录”，不能冒充原文。
+    contentKind: hasLiteral ? 'fulltext' : 'metadata',
   }
 }
 
@@ -359,10 +375,13 @@ export async function resolveUnits(
   config: ResolvedConfig,
   fetchImpl: SourceFetcher = fetchSource,
   policy: SourcePolicy = { domains: [] },
+  lookupImpl?: LookupFetch,
 ): Promise<ClaimUnit[]> {
   const byMarker = new Map(references.map((entry) => [entry.marker, entry]))
   const cache = new Map<string, Promise<SourceDoc>>()
   const budget = { remaining: config.maxFetchPerTurn }
+  // 补查预算与抓取预算分开：一次补查可能换来一整段摘要，比抓一个网页便宜得多。
+  const lookups = { remaining: config.maxLookupsPerTurn }
   // 同一 URL 复用同一个 Promise：并发单元同时引用一篇来源时也只会发一次请求。
   const get = (url: string, origin: SourceOrigin): Promise<SourceDoc> => {
     const cached = cache.get(url)
@@ -386,15 +405,64 @@ export async function resolveUnits(
     cache.set(url, promise)
     return promise
   }
-  // 单个键 → 来源：参考条目走“有链接抓正文、无链接用元数据”的分支。
+  /**
+   * 只有题录时，联网补查一次文献数据库，尽力拿到摘要。
+   *
+   * 三条自我约束：
+   * 1. **限定来源范围时不做补查**——那会把题录发给第三方数据库，违背用户“只用某站点”的意图；
+   * 2. 预算独立且有限（`maxLookupsPerTurn`），不会因为一堆题录把回合拖成串行等待；
+   * 3. 查到的内容一律标 `origin: 'lookup'` 并挂上 `lookup` 溯源信息，
+   *    报告里因此能写明“查的是哪个库、哪个地址”，也才能附风险提示。
+   */
+  const tryLookup = async (entry: ReferenceEntry, base: SourceDoc): Promise<SourceDoc> => {
+    if (!config.lookupMetadata || policy.domains.length > 0) return base
+    if (lookups.remaining <= 0) return base
+    lookups.remaining -= 1
+    const attempt = await lookupMetadata(entry.label, config, entry.identifiers[0], lookupImpl)
+    const provenance = describeLookup(attempt)
+    const text = attempt.text.trim()
+    if (text === '') {
+      // 没查到正文也要留下痕迹：报告里写“已尝试查询但没有可用正文”，而不是装作没查过。
+      return { ...base, lookup: provenance }
+    }
+    return {
+      ...base,
+      text,
+      origin: 'lookup',
+      contentKind: 'fulltext',
+      // 命中记录的地址优先（DOI 链接），比接口地址更适合人工核对。
+      ...(attempt.recordUrl === undefined ? {} : { url: attempt.recordUrl }),
+      lookup: provenance,
+    }
+  }
+  // 单个键 → 来源：参考条目按「原文字符 → 标识符地址 → 元数据」三级取正文。
   const resolveKey = async (key: CitationKey): Promise<SourceDoc | undefined> => {
     if (key.origin === 'reference') {
       const entry = byMarker.get(key.marker)
       if (entry === undefined) return undefined
-      if (entry.url === undefined) return metadataSource(entry)
-      const fetched = await get(entry.url, 'reference')
-      // 抓取失败仍然返回该条目：正文退化为元数据，label 仍可用于关键词/实体比对。
-      return { ...fetched, label: entry.label, text: fetched.status === 'available' ? fetched.text : entry.label }
+      // 1) 条目里附了原文字符（`>` 引用块、`原文：`、`摘要：`）：直接用它，不联网。
+      //    这是最可靠的一级——不依赖数据库是否可访问，也不受登录墙影响。
+      if (entry.literals.length > 0) return metadataSource(entry)
+      // 2) 有链接就用链接；只有标识符时按配置换算出数据库地址。
+      const identifier = entry.identifiers[0]
+      const target = entry.url ?? (config.resolveIdentifiers ? identifier?.url : undefined)
+      // 3) 连地址都没有：只有题录。先把题录当正文（实体/关键词仍能比），
+      //    再尽力补查一次数据库——查不到就如实记成“无效检验”，不判不通过。
+      if (target === undefined) return tryLookup(entry, metadataSource(entry))
+      const fetched = await get(target, 'reference')
+      const usable = fetched.status === 'available' && fetched.text.trim().length > 0
+      // 抓取失败仍然返回该条目：正文退化为题录，label 仍可用于关键词/实体比对；
+      // 标识符与地址保留下来，报告里会写清“原文没抓到，请按这个地址人工核对”。
+      // 注意 contentKind 必须标成 metadata：否则报告会把一行标题当成“来源原文”展示。
+      const degraded: SourceDoc = {
+        ...fetched,
+        label: entry.label,
+        ...(identifier === undefined ? {} : { identifier: identifier.label }),
+        text: usable ? fetched.text : entry.label,
+        contentKind: usable ? 'fulltext' : 'metadata',
+      }
+      // 抓不到正文时同样补查一次：很多出版方站点挡爬虫，但数据库里有摘要。
+      return usable ? degraded : tryLookup(entry, degraded)
     }
     if (key.url === undefined) return undefined
     return get(key.url, key.origin)

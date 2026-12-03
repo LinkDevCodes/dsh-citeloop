@@ -87,6 +87,8 @@ export function checkAnchors(prose: string, source: SourceDoc, config: ResolvedC
   // 来源正文为空时无法做锚定判断，交给 sources 层的 unreachable/empty 失败去报告。
   if (source.text.trim().length === 0) return []
   const sourceText = normalizeText(source.text)
+  // 去掉空白的版本：`维生素 C`（来源里带空格）与 `维生素C`（陈述里不带）应当视为同一个术语。
+  const sourceCompact = sourceText.replace(/\s+/gu, '')
   const sourceNumbers = extractNumberTokens(source.text).map((token) => token.value)
   const failures: Failure[] = []
   const claimNumbers = extractNumberTokens(prose)
@@ -105,7 +107,10 @@ export function checkAnchors(prose: string, source: SourceDoc, config: ResolvedC
   const missingEntities: string[] = []
   for (const entity of extractEntities(prose)) {
     // 实体按小写子串匹配：来源里换行/连字符被清洗后仍应能命中。
-    if (!sourceText.includes(normalizeText(entity))) missingEntities.push(entity)
+    const normalized = normalizeText(entity)
+    if (!sourceText.includes(normalized) && !sourceCompact.includes(normalized.replace(/\s+/gu, ''))) {
+      missingEntities.push(entity)
+    }
   }
   if (missingEntities.length > 0) {
     failures.push({

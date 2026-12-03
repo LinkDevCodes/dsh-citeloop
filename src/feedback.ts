@@ -33,9 +33,9 @@ export function describeFailure(failure: Failure): string {
     case 'no-source':
       return '找不到来源'
     case 'source-unreachable':
-      return '来源无法访问'
+      return '来源无法访问（本次无法核验）'
     case 'source-empty':
-      return '来源没有正文'
+      return '来源没有正文（本次无法核验）'
     case 'numeric-missing':
       return '数字在来源中找不到'
     case 'entity-missing':
@@ -45,9 +45,13 @@ export function describeFailure(failure: Failure): string {
     case 'citation-mismatch':
       return '引用指向错配'
     case 'source-forbidden':
-      return '来源需要登录或权限不足'
+      return '来源需要登录或权限不足（本次无法核验）'
     case 'source-blocked':
-      return '来源不在允许范围内'
+      return '来源不在允许范围内（本次无法核验）'
+    case 'source-metadata-only':
+      return '来源只有题录，没有正文（本次无法核验）'
+    case 'phrase-fragmented':
+      return '来源里只有零散词语，没有完整说法'
   }
 }
 

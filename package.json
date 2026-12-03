@@ -1,6 +1,6 @@
 {
   "name": "dsh-citeloop",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "type": "module",
   "description": "CiteLoop：在模型输出到达用户前做引用-来源一致性验证，并按结构化失败信号驱动针对性重写。",
@@ -12,16 +12,19 @@
     "selftest": "node ../deepseek-harness/node_modules/tsx/dist/cli.mjs scripts/selftest.ts"
   },
   "keywords": [],
-  "author": "",
+  "author": "Link",
   "license": "MIT",
   "packageManager": "pnpm@10.34.8",
   "devDependencies": {
     "@deepseek-ai/cordis": "link:../deepseek-harness/vendor/cordis",
     "@deepseek-ai/dsh-agent": "link:../deepseek-harness/packages/core/agent",
+    "@deepseek-ai/dsh-attachment": "link:../deepseek-harness/packages/attachment/attachment",
     "@deepseek-ai/dsh-commands": "link:../deepseek-harness/packages/interaction/commands",
     "@deepseek-ai/dsh-llm": "link:../deepseek-harness/packages/llm/llm",
     "@deepseek-ai/dsh-session": "link:../deepseek-harness/packages/core/session",
     "@deepseek-ai/dsh-tools": "link:../deepseek-harness/packages/core/tools",
-    "@deepseek-ai/schemastery": "link:../deepseek-harness/vendor/schemastery"
+    "@deepseek-ai/schemastery": "link:../deepseek-harness/vendor/schemastery",
+    "fflate": "link:../deepseek-harness/node_modules/.pnpm/fflate@0.8.2/node_modules/fflate",
+    "pdfjs-dist": "link:../deepseek-harness/node_modules/.pnpm/pdfjs-dist@6.3.289/node_modules/pdfjs-dist"
   }
 }

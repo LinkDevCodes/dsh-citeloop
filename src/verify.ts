@@ -18,7 +18,9 @@
 import type {
   ClaimUnit,
   Failure,
+  SourceDoc,
   SourcePolicy,
+  SourceQuote,
   UnitStatus,
   UnitVerdict,
   VerificationReport,
@@ -28,26 +30,57 @@ import type { ResolvedConfig } from './config.ts'
 import { checkAnchors } from './anchors.ts'
 import { checkOverlap } from './overlap.ts'
 import { checkPointing } from './pointing.ts'
-import { coverageOf, tokenize, uniqueTokens } from './text.ts'
+import { extractNumberTokens } from './text.ts'
+import { coverageOf, collapseWhitespace, findQuote, longestTokenSpan, tokenize, truncate, uniqueTokens } from './text.ts'
+
+/**
+ * 从每份可读来源里截出原文，供报告“把证据摆出来”。
+ *
+ * 先按**整段语义**（不切词、忽略空白与宽窄）去找与陈述逐字对应的片段；
+ * 找不到时退化为来源开头的一段，让人工复核时能看到“来源到底写了什么”，
+ * 而不是只看到一个百分比。
+ *
+ * @param claim - 陈述正文（单元的 `prose`）。
+ * @param sources - 该单元的可读来源。
+ * @returns 与来源一一对应的片段列表；没有可读来源时为空数组。
+ * @example
+ * ```ts
+ * collectQuotes('该服务 P99 为 1200ms', [doc]) // [{ quote: '……P99 为 1200 ms……', matched: true }]
+ * ```
+ */
+function collectQuotes(claim: string, sources: readonly SourceDoc[]): SourceQuote[] {
+  return sources.map((source) => {
+    const match = findQuote(claim, source.text)
+    const quote = match === undefined
+      ? `${truncate(collapseWhitespace(source.text), 180)}`
+      : match.quote
+    return {
+      sourceId: source.id,
+      label: source.label,
+      ...(source.url === undefined ? {} : { url: source.url }),
+      quote: truncate(collapseWhitespace(quote), 400),
+      matched: match !== undefined,
+    }
+  })
+}
 
 /**
  * 判断一条失败是否足以把单元判为“无支撑”。
  *
- * 这里刻意只看严重度、不看失败类型：critical（数字缺失、来源不可达、无来源）与
- * major（专名缺失、覆盖率不足、作者错配）都意味着陈述的硬事实在来源里兑现不了，
- * 对“这句话能否被引用支撑”是同一个结论，因此统一阻断；
- * minor 只表示“有瑕疵但仍可支撑”，是否提示交给 L4 的 `mode` 决定。
+ * 只有内容层面的问题（critical / major）才阻断：数字/专名对不上、覆盖率不足、作者错配。
+ * `minor` 只表示“有瑕疵但仍可支撑”，`info` 表示“这次没法核对”（来源打不开、要登录、
+ * 只有题录），两者都不该把单元判成不通过——尤其不能触发重写。
  *
  * @param failure - L3 各检查产出的一条失败信号。
- * @returns `true` 表示该失败足以把单元降级为 `unsupported`，`false` 表示只到 `partial`。
+ * @returns `true` 表示该失败足以把单元降级为 `unsupported`，`false` 表示不阻断。
  * @example
  * isBlocking({ kind: 'numeric-missing', severity: 'critical', detail: '来源中找不到数字 2019' })
  * // 预期：true
- * isBlocking({ kind: 'keyword-overlap-low', severity: 'minor', detail: '覆盖率 20%' })
- * // 预期：false
+ * isBlocking({ kind: 'source-unreachable', severity: 'info', detail: '来源无法访问' })
+ * // 预期：false（记为无效检验，不判不通过）
  */
 function isBlocking(failure: Failure): boolean {
-  return failure.severity !== 'minor'
+  return failure.severity === 'critical' || failure.severity === 'major'
 }
 
 /**
@@ -90,9 +123,11 @@ export function verifyUnit(
 ): UnitVerdict {
   const activePolicy = policy
   const claimTokens = tokenize(unit.prose)
-  // 词元太少的陈述没有可验证内容（“如上所述。”），跳过而不是判失败。
-  if (claimTokens.length < config.minUnitTokens) {
-    return { unit, status: 'skipped', failures: [], coverage: 1, evidence: [] }
+  // 只有两三个词的短句没有可验证内容（“如上所述。”），跳过而不是判失败。
+  // 数字也算内容量：`启动耗时 900 毫秒` 只有两个词，却有一个关键数字要核对。
+  const claimNumbers = extractNumberTokens(unit.prose)
+  if (claimTokens.length + claimNumbers.length < config.minUnitTokens) {
+    return { unit, status: 'skipped', failures: [], coverage: 1, evidence: [], quotes: [] }
   }
   if (unit.sources.length === 0) {
     const failure: Failure = {
@@ -100,20 +135,22 @@ export function verifyUnit(
       severity: config.requireCitations ? 'critical' : 'major',
       detail: '该陈述带引用标记，但找不到对应的来源（既无链接，也无参考条目）',
     }
-    return { unit, status: 'unsupported', failures: [failure], coverage: 0, evidence: [] }
+    return { unit, status: 'unsupported', failures: [failure], coverage: 0, evidence: [], quotes: [] }
   }
   const failures: Failure[] = []
+  // 来源“取不到”一律记 info：这不是内容不实，而是这次没法核对（无效检验）。
+  // 判成 critical 会把它算进「无支撑」，进而触发重写——模型在拿不到正文时只会编。
   for (const source of unit.sources) {
     if (source.status === 'unreachable') {
       failures.push({
         kind: 'source-unreachable',
-        severity: 'critical',
+        severity: 'info',
         detail: `来源 ${source.label} 无法访问${source.error === undefined ? '' : `（${source.error}）`}`,
       })
     } else if (source.status === 'empty') {
       failures.push({
         kind: 'source-empty',
-        severity: 'major',
+        severity: 'info',
         detail: `来源 ${source.label} 抓到了页面但没有正文`,
       })
     } else if (source.status === 'forbidden') {
@@ -121,13 +158,13 @@ export function verifyUnit(
       // 报告要明确写出这一点，用户才知道该去配凭据而不是改句子。
       failures.push({
         kind: 'source-forbidden',
-        severity: 'critical',
+        severity: 'info',
         detail: `来源 ${source.label} 需要登录或权限不足${source.error === undefined ? '' : `（${source.error}）`}`,
       })
     } else if (source.status === 'blocked') {
       failures.push({
         kind: 'source-blocked',
-        severity: 'critical',
+        severity: 'info',
         detail: `来源 ${source.label} 不在本轮允许的来源范围内${source.error === undefined ? '' : `（${source.error}）`}`,
       })
     }
@@ -139,45 +176,87 @@ export function verifyUnit(
       if (source.url !== undefined) continue
       failures.push({
         kind: 'source-blocked',
-        severity: 'major',
+        severity: 'info',
         detail: `来源 ${source.label} 没有可核对的地址，无法确认是否属于允许的站点`,
       })
     }
   }
-  const available = unit.sources.filter((source) => source.status === 'available' && source.text.trim().length > 0)
-  // 所有来源都不可读：这是“无法验证”，与“无支撑”不同，反馈路径也不同。
-  if (available.length === 0) {
+  // 只有拿到**正文**的来源才能用来核对；题录（标题/出版信息）不能当证据。
+  // 否则报告会出现「来源原文：中华人民共和国药典…」这种把标题当原文的荒谬结果。
+  const readable = unit.sources.filter((source) => source.status === 'available' && source.text.trim().length > 0)
+  const fulltext = readable.filter((source) => source.contentKind !== 'metadata')
+  const metadataOnly = readable.filter((source) => source.contentKind === 'metadata')
+  // 只有题录、没有正文：这是“无法核对”，要单独说清楚，不能算成“内容不实”。
+  if (fulltext.length === 0) {
+    if (metadataOnly.length > 0) {
+      failures.push({
+        kind: 'source-metadata-only',
+        severity: 'info',
+        detail: `来源 ${metadataOnly.map((source) => source.label).join('、')} 只有题录信息，没有可核对的正文`,
+      })
+    }
+    // 只有「来源打不开/要登录/超出范围/只有题录」——全部是非内容问题，
+    // 这些单元记为「无效检验」（unreachable 状态），不算不通过。
     return {
       unit,
-      status: failures.length > 0 ? 'unreachable' : 'unsupported',
-      failures,
+      status: 'unreachable',
+      failures: dedupeFailures(failures),
       coverage: 0,
       evidence: [],
+      quotes: [],
     }
   }
   let bestCoverage = 0
-  for (const source of available) {
+  // 先找“逐字对应”的原文片段：它比词元覆盖率更硬。
+  // 陈述与来源在语义完整的前提下逐字重合时，说明这句话确实出自该来源，
+  // 再拿覆盖率去挑刺就是误报（中文短语被空格/换行拆开后覆盖率会天然偏低）。
+  const quotes = collectQuotes(unit.prose, fulltext)
+  // 逐字片段必须覆盖陈述的大半才算“这句话出自来源”。
+  // 只重合开头十个字（`该服务 P99 延迟为 1`）就放行，等于放过数字被改掉的情况。
+  const claimChars = unit.prose.replace(/\s+/gu, '').length
+  const requiredQuoteChars = Math.max(8, Math.ceil(claimChars * 0.5))
+  const literalSupport = quotes.some((quote) => quote.matched
+    && quote.quote.replace(/\s+/gu, '').length >= requiredQuoteChars)
+  // 要求陈述里有**连续**的一段词出现在来源中：只靠「词都出现过」会放过拼凑，
+  // 例如来源在讲“酸性介质”，陈述却把它们拆到不同句子里重组。
+  const requiredSpan = Math.min(6, Math.max(2, Math.ceil(claimTokens.length * 0.5)))
+  for (const source of fulltext) {
     const coverage = coverageOf(unit.prose, source.text)
     bestCoverage = Math.max(bestCoverage, coverage.coverage)
+    if (literalSupport) continue
     const overlap = checkOverlap(coverage, config)
     if (overlap !== undefined) {
       failures.push({ ...overlap, detail: `${overlap.detail}（来源：${source.label}）` })
     }
+    const span = longestTokenSpan(claimTokens, tokenize(source.text))
+    if (span < requiredSpan) {
+      failures.push({
+        kind: 'phrase-fragmented',
+        severity: 'major',
+        detail: `来源 ${source.label} 里只找到零散的词语（最长连续 ${String(span)} 个词），没有出现完整的说法`,
+      })
+    }
   }
   // 锚定检查在合并正文里做：多来源共同支撑时，数字可以分散在不同来源中。
-  const mergedText = available.map((source) => source.text).join('\n')
-  const anchorSource = { ...available[0]!, text: mergedText }
+  const mergedText = fulltext.map((source) => source.text).join('\n')
+  const anchorSource = { ...fulltext[0]!, text: mergedText }
   failures.push(...checkAnchors(unit.prose, anchorSource, config))
-  for (const source of available) {
+  for (const source of readable) {
     failures.push(...checkPointing(unit.citations, source))
   }
   const deduped = dedupeFailures(failures)
-  const status: UnitStatus = deduped.some(isBlocking)
+  const blocking = deduped.filter(isBlocking)
+  // 只有 info 类失败（来源取不到/只有题录）时判「无效检验」，而不是「部分支撑」：
+  // 这地方我们什么都没核对到，说“部分支撑”会误导用户以为内容被审过一半。
+  const onlyUnverifiable = deduped.length > 0 && deduped.every((failure) => failure.severity === 'info')
+  const status: UnitStatus = blocking.length > 0
     ? 'unsupported'
-    : deduped.length > 0
-      ? 'partial'
-      : 'supported'
-  return { unit, status, failures: deduped, coverage: bestCoverage, evidence: available }
+    : onlyUnverifiable
+      ? 'unreachable'
+      : deduped.length > 0
+        ? 'partial'
+        : 'supported'
+  return { unit, status, failures: deduped, coverage: bestCoverage, evidence: fulltext, quotes }
 }
 
 /**
@@ -287,7 +366,10 @@ export function verifyDraft(
 export function failureTokens(report: VerificationReport): string[] {
   const tokens = new Set<string>()
   for (const verdict of report.units) {
-    if (verdict.status === 'supported' || verdict.status === 'skipped') continue
+    // 无法核验的单元不是“失败单元”：把它算进来会让相似度检测误判成“原地打转”。
+    if (verdict.status === 'supported' || verdict.status === 'skipped' || verdict.status === 'unreachable') {
+      continue
+    }
     for (const token of uniqueTokens(tokenize(verdict.unit.prose)).slice(0, 16)) tokens.add(token)
   }
   return [...tokens]

@@ -36,7 +36,10 @@ export interface Config {
   strictNumbers: boolean
   /** 是否要求“有结论的句子必须带引用”；true 时无引用的陈述记为 `no-source`。 */
   requireCitations: boolean
-  /** 单元词元数下限：低于它的短句（“是的”“如上所述”）不参与判定，避免假阳性。 */
+  /**
+   * 单元内容量下限：关键词数 + 数字个数低于它的短句（“是的”“如上所述”）不参与判定。
+   * 按词分词后一句中文往往只有两三个词，默认值因此比 bigram 时代更低。
+   */
   minUnitTokens: number
   /** 单个来源正文的最大字符数（超过截断）。 */
   maxSourceChars: number
@@ -44,6 +47,16 @@ export interface Config {
   fetchTimeoutMs: number
   /** 单次回合内最多抓取多少个来源（成本/延迟护栏）。 */
   maxFetchPerTurn: number
+  /**
+   * 是否把 DOI / arXiv / PMID / ISBN 换算成数据库地址并**尝试抓取原文**。
+   *
+   * 默认 `true`：参考条目只写了 `doi:10.1145/…` 时，CiteLoop 会去 `doi.org`
+   * 取论文页面（或元数据）来比对，而不是只看条目里那几行字。
+   *
+   * 关掉后仍会换算地址并写进报告（用户可手动点开），但不再发请求——
+   * 适合离线环境、或不想让插件替你访问数据库的场景。
+   */
+  resolveIdentifiers: boolean
   /** 哪些工具的输出可以被当作“检索证据”回收（默认覆盖常见检索类工具）。 */
   retrievalTools: string[]
   /** 连续两次失败单元的 Jaccard 超过它 → `unstable-iteration` 熔断。 */
@@ -87,6 +100,34 @@ export interface Config {
   autoCredentialForm: boolean
   /** 单回合最多探测几个站点（默认 3，上限 10），避免一回合串行探测拖慢回答。 */
   maxLoginProbes: number
+  /**
+   * 斜杠命令的结论是否**交给模型在对话里呈现**（默认 `true`）。
+   *
+   * DSH 的命令回执只是会话日志里的一行，结论常常看不到；打开后，
+   * 命令会把结果作为一条消息交给模型，由模型原样复述成一条用户可见的回复。
+   * 关掉后回到“只给一行回执”的行为（不额外消耗一次模型调用）。
+   */
+  deliverToChat: boolean
+  /**
+   * 单个附件文件参与校验的最大字符数（默认 200000）。
+   *
+   * 命令支持挂文件（`/citeloop <附件>`），文件读进来后会按这个上限截断，
+   * 并在输出里标记「已截断」。调大能覆盖更长的论文/报告，代价是校验更慢、
+   * 报告更长；调小则更快，但可能把后半篇的引用切掉。
+   */
+  maxFileChars: number
+  /**
+   * 来源「只有题录、没有正文」时，是否联网到文献数据库补查摘要（默认 `true`）。
+   *
+   * 补查只用无需密钥的公开接口（Crossref、arXiv），命中后会把**查询地址与命中记录**
+   * 写进报告；因为不是出版方原文，报告会附内容风险提示。
+   * 关掉后只做本地比对，题录来源一律记为「无效检验」。
+   */
+  lookupMetadata: boolean
+  /** 单次补查的超时（毫秒，默认 8000）。数据库响应慢时不会被拖住整个回合。 */
+  lookupTimeoutMs: number
+  /** 单回合最多补查几个题录来源（默认 3，上限 10）；设为 0 等于关闭补查。 */
+  maxLookupsPerTurn: number
 }
 
 /** schemastery 配置 schema：cordis.yml 的 `config:` 与它做校验。 */
@@ -97,10 +138,11 @@ export const Config: z<Config> = z.object({
   coverageThreshold: z.percent().default(0.35).description('关键词覆盖率阈值'),
   strictNumbers: z.boolean().default(false).description('数字锚定严格模式'),
   requireCitations: z.boolean().default(false).description('是否强制要求引用'),
-  minUnitTokens: z.natural().default(4).description('参与判定的最小词元数'),
+  minUnitTokens: z.natural().default(3).description('参与判定的最小内容量（关键词数 + 数字个数）'),
   maxSourceChars: z.natural().default(60_000).description('单个来源正文最大字符数'),
   fetchTimeoutMs: z.natural().default(12_000).description('抓取超时（毫秒）'),
   maxFetchPerTurn: z.natural().default(12).description('每回合最多抓取来源数'),
+  resolveIdentifiers: z.boolean().default(true).description('是否按 DOI/arXiv/PMID/ISBN 抓取原文（关掉只换算地址）'),
   retrievalTools: z
     .array(z.string())
     .default(['web_search', 'web_fetch', 'search', 'fetch', 'browse'])
@@ -116,6 +158,11 @@ export const Config: z<Config> = z.object({
   credentialStore: z.boolean().default(true).description('是否允许 /citeloop-login 把凭据写入文件'),
   autoCredentialForm: z.boolean().default(true).description('来源需要登录时自动生成凭据采集表'),
   maxLoginProbes: z.natural().default(3).description('单回合最多探测几个站点'),
+  deliverToChat: z.boolean().default(true).description('斜杠命令的结果是否交给模型在对话里呈现'),
+  maxFileChars: z.natural().default(200_000).description('单个附件文件参与校验的最大字符数'),
+  lookupMetadata: z.boolean().default(true).description('只有题录时是否联网补查摘要（Crossref / arXiv）'),
+  lookupTimeoutMs: z.natural().default(8_000).description('单次补查的超时（毫秒）'),
+  maxLookupsPerTurn: z.natural().default(3).description('每回合最多补查几个题录来源'),
 })
 
 /** 已解析、已归一化的配置（值域被钳制过）。 */
@@ -136,10 +183,11 @@ export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   coverageThreshold: 0.35,
   strictNumbers: false,
   requireCitations: false,
-  minUnitTokens: 4,
+  minUnitTokens: 3,
   maxSourceChars: 60_000,
   fetchTimeoutMs: 12_000,
   maxFetchPerTurn: 12,
+  resolveIdentifiers: true,
   retrievalTools: Object.freeze(['web_search', 'web_fetch', 'search', 'fetch', 'browse']),
   unitJaccardStop: 0.85,
   citationCollapseRatio: 0.5,
@@ -149,6 +197,11 @@ export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   credentialStore: true,
   autoCredentialForm: true,
   maxLoginProbes: 3,
+  deliverToChat: true,
+  maxFileChars: 200_000,
+  lookupMetadata: true,
+  lookupTimeoutMs: 8_000,
+  maxLookupsPerTurn: 3,
 })
 
 /**
@@ -275,6 +328,7 @@ export function resolveConfig(
     maxSourceChars: Math.round(clamp(source.maxSourceChars ?? NaN, 500, 2_000_000, DEFAULT_CONFIG.maxSourceChars)),
     fetchTimeoutMs: Math.round(clamp(source.fetchTimeoutMs ?? NaN, 500, 120_000, DEFAULT_CONFIG.fetchTimeoutMs)),
     maxFetchPerTurn: Math.round(clamp(source.maxFetchPerTurn ?? NaN, 0, 100, DEFAULT_CONFIG.maxFetchPerTurn)),
+    resolveIdentifiers: source.resolveIdentifiers ?? DEFAULT_CONFIG.resolveIdentifiers,
     retrievalTools: Array.isArray(source.retrievalTools) && source.retrievalTools.length > 0
       ? Object.freeze([...new Set(source.retrievalTools.map((name) => String(name)))])
       : DEFAULT_CONFIG.retrievalTools,
@@ -286,5 +340,10 @@ export function resolveConfig(
     credentialStore: source.credentialStore ?? DEFAULT_CONFIG.credentialStore,
     autoCredentialForm: source.autoCredentialForm ?? DEFAULT_CONFIG.autoCredentialForm,
     maxLoginProbes: Math.round(clamp(source.maxLoginProbes ?? NaN, 0, 10, DEFAULT_CONFIG.maxLoginProbes)),
+    deliverToChat: source.deliverToChat ?? DEFAULT_CONFIG.deliverToChat,
+    maxFileChars: Math.round(clamp(source.maxFileChars ?? NaN, 1_000, 5_000_000, DEFAULT_CONFIG.maxFileChars)),
+    lookupMetadata: source.lookupMetadata ?? DEFAULT_CONFIG.lookupMetadata,
+    lookupTimeoutMs: Math.round(clamp(source.lookupTimeoutMs ?? NaN, 1_000, 30_000, DEFAULT_CONFIG.lookupTimeoutMs)),
+    maxLookupsPerTurn: Math.round(clamp(source.maxLookupsPerTurn ?? NaN, 0, 10, DEFAULT_CONFIG.maxLookupsPerTurn)),
   })
 }
